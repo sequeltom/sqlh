@@ -7,8 +7,8 @@ What makes it agent-friendly, in brief: compact typed output with hard limits, e
 Status: early (0.x). Releases are signed and tested, and the output format is versioned, but flags and output may still change between minor versions. See [docs/PLAN.md](docs/PLAN.md) for what's being worked on.
 
 **Requirements:**
-- Windows x64. Validated on Windows 11.
-- SQL Server 2016 SP3 or later. Tested on 2016 SP3, 2017, 2019, 2022 and 2025.
+- Windows x64: Windows 10 1809 or Windows Server 2019 or later, since every connection sets up TLS. Validated on Windows 11.
+- SQL Server 2016 SP3 or later. Tested on 2016 SP3, 2019, 2022 and 2025.
 - A SQL login, or Windows authentication (NTLM or Kerberos).
 - Connections are encrypted by default. `-C` trusts a self-signed certificate.
 - Not yet supported: Azure SQL, Entra ID, macOS and Linux.
@@ -101,7 +101,7 @@ CREATE LOGIN [CONTOSO\sqlh-agent] FROM WINDOWS;
 -- SQL Server 2022 and later: activity, and the error log.
 GRANT VIEW SERVER PERFORMANCE STATE TO [CONTOSO\sqlh-agent];
 GRANT VIEW ANY ERROR LOG TO [CONTOSO\sqlh-agent];
--- SQL Server 2016 and 2019 have neither: VIEW SERVER STATE covers both, and shows more.
+-- SQL Server 2016 to 2019 have neither (leave out the two grants above): VIEW SERVER STATE covers both, but opens more.
 -- GRANT VIEW SERVER STATE TO [CONTOSO\sqlh-agent];
 
 -- In each database the agent reads.
