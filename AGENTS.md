@@ -98,7 +98,8 @@ tests/smoke.sql  read-only end-to-end script for a real server; tests/golden/ ho
 scripts/check.ps1  the release check: fmt, clippy (both feature sets), tests, --locked release build,
                  size budget (3.25 MiB, the unsigned exe), in-box imports; -Live adds the live tests. CI and the release
                  workflow run it; it remaps the cargo registry's path in every build (decision 97)
-.github/workflows/  ci.yml (check.ps1 on every push and PR); release.yml (tag or dispatch: build,
+.github/workflows/  ci.yml (check.ps1 on every push and PR, skipped when only files nothing reads change:
+                 scripts/ci-changes.ps1, decision 104); release.yml (tag or dispatch: build,
                  read-only; sign, the only job with the Azure token, which never runs the exe;
                  verify, read-only; publish, the draft release; plan-history.md 3.6, R22);
                  build also uploads the tests' binary for AppVeyor (decision 75);
