@@ -31,12 +31,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $script:Crate = 'mssql-tds'
-# Anything that reaches an issue's title or body from outside is one of these shapes first.
-$script:Release = '^\d+\.\d+\.\d+$'
-$script:Sha = '^[0-9a-f]{40}$'
+# Anything that reaches an issue's title or body from outside is one of these shapes first,
+# matched with -cmatch: \A and \z, not ^ and $, which let a final newline through, and ASCII
+# classes, not \d, which takes any Unicode digit (R75).
+$script:Release = '\A[0-9]+\.[0-9]+\.[0-9]+\z'
+$script:Sha = '\A[0-9a-f]{40}\z'
 
 function Get-PinnedVersion([string]$cargoToml) {
-    $pins = [regex]::Matches($cargoToml, '(?m)^mssql-tds = "=(\d+\.\d+\.\d+)"[ \t]*(#.*)?\r?$')
+    $pins = [regex]::Matches($cargoToml, '(?m)^mssql-tds = "=([0-9]+\.[0-9]+\.[0-9]+)"[ \t]*(#.*)?\r?$')
     if ($pins.Count -ne 1) {
         throw 'Cargo.toml has no single exact pin of the form mssql-tds = "=x.y.z"'
     }
@@ -63,7 +65,7 @@ function Get-Findings([string]$pinned, [object[]]$versions) {
     }
     # Only the newest: an upgrade goes straight to it, past any between.
     $newest = $versions |
-        Where-Object { -not $_.Yanked -and $_.Version -match $script:Release -and
+        Where-Object { -not $_.Yanked -and $_.Version -cmatch $script:Release -and
             [version]$_.Version -gt [version]$pinned } |
         Sort-Object { [version]$_.Version } |
         Select-Object -Last 1
@@ -81,7 +83,7 @@ function Find-BumpCommit([string[]]$lines, [string]$version) {
     $subject = '^Bump released TDS crates to ' + [regex]::Escape($version) + '(\s|$)'
     foreach ($line in $lines) {
         $sha, $rest = $line -split "`t", 2
-        if ($sha -match $script:Sha -and $rest -match $subject) { return $sha }
+        if ($sha -cmatch $script:Sha -and $rest -cmatch $subject) { return $sha }
     }
 }
 
@@ -130,51 +132,59 @@ $filed
 "@
 }
 
+# The watch itself: the pin, the index, the issues already filed, and a new issue for each
+# finding not yet filed. The mock test runs it with gh and Invoke-WebRequest replaced.
+function Invoke-Watch([string]$Root, [switch]$DryRun) {
+    $pinned = Get-PinnedVersion (Get-Content -Raw (Join-Path $Root 'Cargo.toml'))
+
+    # The index path for a name of four or more characters: its first two, then its next two.
+    $url = "https://index.crates.io/$($script:Crate.Substring(0, 2))/$($script:Crate.Substring(2, 2))/$script:Crate"
+    $response = Invoke-WebRequest -Uri $url -UserAgent 'sqlh-upstream-watch' -TimeoutSec 60
+    $index = if ($response.Content -is [byte[]]) {
+        [Text.Encoding]::UTF8.GetString($response.Content)
+    } else { $response.Content }
+    $findings = @(Get-Findings $pinned @(Read-IndexVersions $index))
+    if (-not $findings) {
+        Write-Host "$script:Crate $pinned is the newest release and not yanked"
+        return
+    }
+
+    # Every title, open or closed, every page: a list capped at 1,000 would lose an older
+    # issue and file it again (R74). The issues endpoint lists pull requests too; their titles
+    # never match a finding's.
+    $existing = @(gh api --paginate 'repos/{owner}/{repo}/issues?state=all&per_page=100' --jq '.[].title')
+    if ($LASTEXITCODE) { throw 'listing the issues failed' }
+
+    foreach ($finding in $findings) {
+        if ($existing -ccontains $finding.Title) {
+            Write-Host "already filed: $($finding.Title)"
+            continue
+        }
+        $commits = ''
+        if ($finding.Kind -eq 'published') {
+            # A link only; the issue is still worth filing without it.
+            $lines = @(gh api 'repos/microsoft/mssql-rs/commits?path=mssql-tds/Cargo.toml&per_page=100' `
+                    --jq '.[] | .sha + "\t" + (.commit.message | split("\n")[0])' 2>$null)
+            if ($LASTEXITCODE) { $lines = @() }
+            $commits = Get-CommitsLink $lines $pinned $finding.Version
+        }
+        $body = New-IssueBody $finding $pinned $commits
+        if ($DryRun) {
+            Write-Host "would file: $($finding.Title)`n$body"
+            continue
+        }
+        $file = New-TemporaryFile
+        try {
+            Set-Content -LiteralPath $file -Value $body -NoNewline -Encoding utf8NoBOM
+            gh issue create --title $finding.Title --body-file $file --label dependencies
+            if ($LASTEXITCODE) { throw "gh issue create failed for: $($finding.Title)" }
+        } finally {
+            Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-$root = Split-Path $PSScriptRoot -Parent
-$pinned = Get-PinnedVersion (Get-Content -Raw (Join-Path $root 'Cargo.toml'))
-
-# The index path for a name of four or more characters: its first two, then its next two.
-$url = "https://index.crates.io/$($script:Crate.Substring(0, 2))/$($script:Crate.Substring(2, 2))/$script:Crate"
-$response = Invoke-WebRequest -Uri $url -UserAgent 'sqlh-upstream-watch' -TimeoutSec 60
-$index = if ($response.Content -is [byte[]]) {
-    [Text.Encoding]::UTF8.GetString($response.Content)
-} else { $response.Content }
-$findings = @(Get-Findings $pinned @(Read-IndexVersions $index))
-if (-not $findings) {
-    Write-Host "$script:Crate $pinned is the newest release and not yanked"
-    exit 0
-}
-
-$existing = @(gh issue list --state all --limit 1000 --json title --jq '.[].title')
-if ($LASTEXITCODE) { throw 'gh issue list failed' }
-
-foreach ($finding in $findings) {
-    if ($existing -ccontains $finding.Title) {
-        Write-Host "already filed: $($finding.Title)"
-        continue
-    }
-    $commits = ''
-    if ($finding.Kind -eq 'published') {
-        # A link only; the issue is still worth filing without it.
-        $lines = @(gh api 'repos/microsoft/mssql-rs/commits?path=mssql-tds/Cargo.toml&per_page=100' `
-                --jq '.[] | .sha + "\t" + (.commit.message | split("\n")[0])' 2>$null)
-        if ($LASTEXITCODE) { $lines = @() }
-        $commits = Get-CommitsLink $lines $pinned $finding.Version
-    }
-    $body = New-IssueBody $finding $pinned $commits
-    if ($DryRun) {
-        Write-Host "would file: $($finding.Title)`n$body"
-        continue
-    }
-    $file = New-TemporaryFile
-    try {
-        Set-Content -LiteralPath $file -Value $body -NoNewline -Encoding utf8NoBOM
-        gh issue create --title $finding.Title --body-file $file --label dependencies
-        if ($LASTEXITCODE) { throw "gh issue create failed for: $($finding.Title)" }
-    } finally {
-        Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue
-    }
-}
+Invoke-Watch -Root (Split-Path $PSScriptRoot -Parent) -DryRun:$DryRun
 exit 0
