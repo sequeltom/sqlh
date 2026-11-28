@@ -16,8 +16,9 @@
     3. Runs the process tests once (no server), against the signed exe.
     4. For each instance named in $env:SQLH_CI_INSTANCES (or -Instances), one at a time, since
        every instance on the images listens on 1433 by default (Invoke-Instances): starts it;
-       writes a Windows-auth profile for COMPUTERNAME\INSTANCE, a named instance found through
-       SQL Browser; prints the server's version and how the login was made; creates the
+       waits, three minutes at most, until SQL Browser reports it on a port that takes a
+       connection (Wait-Instance); writes a Windows-auth profile for COMPUTERNAME\INSTANCE, a
+       named instance found through SQL Browser; prints the server's version and how the login was made; creates the
        scratch database (tests/fixtures/sqlh_test.sql); runs the live tests; stops it. The
        login is real local SSPI through the driver's per-hop provider (db::spn, decision 72),
        with SQL Browser's port. It doesn't exercise the provider's name lookup: the driver
@@ -41,6 +42,98 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Wait-Instance's budget, in seconds from when Start-Service returned: every ask, connect and
+# pause is cut to what is left of it, so the wait ends by then (R73). The mock test lowers it.
+$ReadySeconds = 180
+
+# The instance's TCP port from SQL Browser's answer to CLNT_UCAST_INST ([MC-SQLR]'s
+# SVR_RESP: 0x05, a little-endian length, then `key;value;` pairs ending in `;;`), or $null
+# when the answer isn't that instance's or names no TCP port.
+function Get-BrowserTcpPort([byte[]]$Response, [string]$Instance) {
+    if (-not $Response -or $Response.Length -lt 3 -or $Response[0] -ne 5) { return $null }
+    $size = $Response[1] + 256 * $Response[2]
+    if ($Response.Length -lt 3 + $size) { return $null }
+    $fields = [Text.Encoding]::ASCII.GetString($Response, 3, $size) -split ';'
+    $pairs = @{}
+    for ($i = 0; $i + 1 -lt $fields.Count -and $fields[$i]; $i += 2) { $pairs[$fields[$i]] = $fields[$i + 1] }
+    $port = 0
+    if ($pairs['InstanceName'] -ne $Instance -or -not [int]::TryParse("$($pairs['tcp'])", [ref]$port) -or
+        $port -lt 1 -or $port -gt 65535) { return $null }
+    $port
+}
+
+# Milliseconds on a monotonic clock; the mock test replaces it, and Start-Sleep, to check the
+# budget without waiting.
+function Get-Monotonic { [Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency }
+
+# The mock test replaces it with a client whose connect never completes.
+function New-TcpClient { New-Object Net.Sockets.TcpClient }
+
+# A socket error's code, from the SocketException under PowerShell's wrapper.
+function Get-SocketCode($err) {
+    $e = $err.Exception
+    while ($e -and $e -isnot [Net.Sockets.SocketException]) { $e = $e.InnerException }
+    if ($e) { "$($e.SocketErrorCode)" } else { $err.Exception.Message }
+}
+
+# One ask, within $WithinMs in all: SQL Browser on UDP 1434 of this computer (the mock test's
+# fake Browser is on a port of its own), then a TCP connect to the port it names. Returns the
+# port if both succeed, else no port and why, for the failure Wait-Instance reports.
+function Get-InstancePort([string]$Instance, [int]$WithinMs = 3000, [string]$Address = '127.0.0.1', [int]$BrowserPort = 1434) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $udp = New-Object Net.Sockets.UdpClient
+    try {
+        # 0 would wait forever.
+        $udp.Client.ReceiveTimeout = [Math]::Max(1, [Math]::Min(1000, $WithinMs))
+        $request = [byte[]](@(4) + [Text.Encoding]::ASCII.GetBytes($Instance) + @(0))
+        [void]$udp.Send($request, $request.Length, $Address, $BrowserPort)
+        $from = New-Object Net.IPEndPoint([Net.IPAddress]::Any, 0)
+        try { $answer = $udp.Receive([ref]$from) }
+        catch [Net.Sockets.SocketException] {
+            return [pscustomobject]@{ Port = $null; Cause = "no answer from SQL Browser ($(Get-SocketCode $_))" }
+        }
+        $port = Get-BrowserTcpPort $answer $Instance
+        if (-not $port) { return [pscustomobject]@{ Port = $null; Cause = 'SQL Browser answered without the instance on tcp' } }
+        # Connect, with no wait past the ask's time: Connect itself has no deadline.
+        $tcp = New-TcpClient
+        try {
+            $pending = $tcp.BeginConnect($Address, $port, $null, $null)
+            if (-not $pending.AsyncWaitHandle.WaitOne([int][Math]::Max(1, $WithinMs - $clock.ElapsedMilliseconds))) {
+                return [pscustomobject]@{ Port = $null; Cause = "tcp $port didn't take a connection in time" }
+            }
+            $tcp.EndConnect($pending)
+            [pscustomobject]@{ Port = $port; Cause = '' }
+        }
+        catch [Net.Sockets.SocketException] {
+            [pscustomobject]@{ Port = $null; Cause = "tcp ${port}: $(Get-SocketCode $_)" }
+        }
+        finally { $tcp.Close() }
+    }
+    finally { $udp.Close() }
+}
+
+# Waits until SQL Browser reports the instance on a port that takes a connection, before the
+# first connect (PLAN.md §4, AppVeyor, finding A: one connect through Browser failed right
+# after Start-Service returned): asks up to 3 s each, a second apart, all within
+# $ReadySeconds. A wait for the server, never a retry of a test; the connect that follows
+# still decides (IPv4 readiness isn't the driver's IPv6 path, TDS or the login).
+function Wait-Instance([string]$Instance) {
+    $start = Get-Monotonic
+    $deadline = $start + 1000.0 * $script:ReadySeconds
+    $cause = 'no ask made'
+    while (($left = $deadline - (Get-Monotonic)) -gt 0) {
+        $ask = Get-InstancePort $Instance ([int][Math]::Ceiling([Math]::Min(3000, $left)))
+        if ($ask.Port) {
+            Write-Host "$Instance is on tcp $($ask.Port), $([int]((Get-Monotonic) - $start)) ms after Start-Service returned"
+            return
+        }
+        $cause = $ask.Cause
+        $left = $deadline - (Get-Monotonic)
+        if ($left -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling([Math]::Min(1000, $left))) }
+    }
+    throw "SQL Browser didn't report it on a port that takes a connection within $($script:ReadySeconds) s; the last ask: $cause"
+}
+
 # One instance, from start to stop. Returns its failures, each naming its stage, and whether
 # its service is known to have stopped. Any error, a cmdlet's or an executable's exit code,
 # ends the instance's work at its stage; the stop is always tried. `$Exe` and `$TestsExe` are
@@ -52,6 +145,8 @@ function Test-Instance([string]$Instance, $Exe, $TestsExe, [string]$Config) {
     $stage = 'start'
     try {
         Start-Service $service
+        $stage = 'ready'
+        Wait-Instance $Instance
         $stage = 'connect'
         $name = 'ci_' + $Instance.ToLowerInvariant()
         # sqlh's own subset of TOML (DESIGN.md §9): the backslash is escaped. The server's

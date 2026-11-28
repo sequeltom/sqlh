@@ -105,8 +105,8 @@ scripts/check.ps1  the release check: fmt, clippy (both feature sets), tests, --
                  upstream-watch.yml (daily: scripts/upstream-watch.ps1 files an issue for a newer
                  or yanked mssql-tds; its mocked tests, .tests.ps1, run by check.ps1; PLAN.md §4,
                  Upstream watch)
-appveyor.yml, scripts/appveyor-live.ps1 (and .tests.ps1, its mocked instance loop, run by
-                 check.ps1)  release certification on AppVeyor, started by hand:
+appveyor.yml, scripts/appveyor-live.ps1 (and .tests.ps1, its mocked instance loop and
+                 SQL Browser reads, run by check.ps1)  release certification on AppVeyor, started by hand:
                  the release run's signed exe and tests against AppVeyor's SQL Servers, Windows
                  auth, nothing compiled (decision 75; PLAN.md §4, AppVeyor)
 about.toml, about.hbs  cargo-about's accepted licences and the THIRD-PARTY-NOTICES.html template
@@ -226,4 +226,4 @@ Keep this section short: where the work stands and what comes next. Review and f
 - **Planned, not started** (PLAN.md): `definition` paging and `info`'s dial name, AG role and time zone (MCP client feedback); setting the default profile; the md format; Azure SQL support and testing, whose scope is an owner decision.
 - **Direction:** the CLI is the center, MCP a second front end (decision 46). Hosted MCP for remote connectors is planned with Entra pass-through only (decision 47; a shared read-only login is its backup, not built), and builds MCP's own exe first. The CLI is optimized for local, offline and small models (24 GB of VRAM or less): what they must read comes first, and there is no daemon behind it (decision 48).
 - **Open:** the items carried over from finished work (PLAN.md §4, "Carried over from finished work"), among them the agent timeout trial and the flake `a_fast_narrow_result_is_bounded_by_t_in_every_mode` (one cause fixed 2026-11-13); the managed-laptop check (antivirus, EDR and AppLocker or WDAC), now after the release (decision 98), and AppVeyor's certification of 0.2.0; the driver items still unverified in [docs/notes/m0-driver-spike.md](docs/notes/m0-driver-spike.md).
-- **Reviews:** decision 97's build remap and unsigned budget are accepted at 49acea2 (same tree as main's a04a41c), with no new numbered findings. The release dispatch it recommended before the tag ran on `637c3ab` and passed (PLAN.md §4, 0.2.0 release). R69 through R72 are closed, with R71's SC-default reachability still unverified. Evidence and limits are in PLAN.md §4. The last finding is R72, so the next is R73.
+- **Reviews:** R73 through R75 are verified fixed at 2ade103, with no new findings. Decision 102 and zeroize 1.9.2 on x64 remain accepted with limits. Actual Browser/2019 RTM and final signed-release certification remain pending; the diagnostic blocker stall stays recorded for diagnosis. Evidence and judgments are in PLAN.md §4. The last finding is R75, so the next is R76.
