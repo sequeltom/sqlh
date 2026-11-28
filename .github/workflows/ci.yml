@@ -1,6 +1,11 @@
 # CI (plan-history.md 3.5): every push to main and every pull request runs the same checks
 # as scripts/check.ps1 locally, so the two can't drift. No live tests (there is no server
 # here) and no secrets, so forks and pull requests can run it.
+#
+# A change to files nothing reads (decision 104) skips the check. Not with a path filter on
+# the trigger: the workflow wouldn't run, branch protection's required `check` would never
+# report, and the pull request would wait forever. Instead `changes` decides, and `check` is
+# skipped by its condition, which GitHub counts as passed.
 name: CI
 
 on:
@@ -15,7 +20,33 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.decide.outputs.code }}
+
+    steps:
+    # The whole history, so the base is there to compare with.
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Decide
+      id: decide
+      shell: pwsh
+      env:
+        CI_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        CI_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      run: ./scripts/ci-changes.ps1
+
   check:
+    needs: changes
+    # Runs unless `changes` succeeded and answered exactly `false`: if it failed, was skipped
+    # or gave no answer, the check runs. `!cancelled()`, not `always()`, so a cancelled run
+    # stays cancelled.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: windows-latest
     # A run takes about 15 minutes. A test process that hangs is killed by the tests' own
     # watchdog (tests/cli.rs, `finish`, R43); this bounds anything else, which would
