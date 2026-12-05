@@ -9637,6 +9637,61 @@ mod live {
     }
 
     // What the guard's refusal of `AI_GENERATE_EMBEDDINGS` goes by (decision 55, DESIGN.md §7).
+    // U6 (upstream-issues.md): SQL Server stores bytes that aren't UTF-8 in a UTF-8 collation's
+    // `varchar` as given, and mssql-tds 0.4.0 panicked decoding a short one (exit 10, an
+    // internal error, reproduced 2026-12-02); `varchar(max)` went through sqlh's own cutter,
+    // which replaced them. Both now read U+FFFD. UTF-8 collations came with SQL Server 2019 (15),
+    // so 2016 answers error 448, an invalid collation.
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn malformed_utf8_in_a_utf8_collation_reads_as_a_replacement_character() {
+        let (p, db) = target();
+        let server = Live::server(&p, &db);
+        let sql = "CREATE TABLE #t (a varchar(10) COLLATE Latin1_General_100_CI_AS_SC_UTF8, \
+                   m varchar(max) COLLATE Latin1_General_100_CI_AS_SC_UTF8);\n\
+                   INSERT #t VALUES (0x41FF42, 0x41FF42);\n\
+                   SELECT a, m FROM #t;";
+        let r = live(&p, &db, &["-Q", sql]);
+        if server_major(&*server) >= 15 {
+            assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+            assert!(
+                r.stdout
+                    .contains("a:varchar(10)\tm:varchar(max)\nA\u{fffd}B\tA\u{fffd}B\n"),
+                "{}",
+                r.stdout
+            );
+        } else {
+            assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+            assert!(r.stdout.contains("-- error 448 "), "{}", r.stdout);
+        }
+    }
+
+    // mssql-tds 0.4.0 decoded a collation whose LCID was missing from its table as Windows-1252,
+    // so 0.2.1 showed Hungarian_Technical's `ő` (0xF5 in code page 1250) as `õ` and
+    // Japanese_Unicode's text as mojibake, short values and `varchar(max)` alike, on 2025 and
+    // 2016 (2026-12-05). 0.5.0 resolves the code page from the sort ID and LCID first
+    // (driver-0.5.0.md, Collations).
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn collations_beyond_the_old_lcid_table_read_in_their_own_code_page() {
+        let (p, db) = target();
+        let sql = "SELECT CAST(N'ő' COLLATE Hungarian_Technical_CI_AS AS varchar(10)) AS hu, \
+                   CAST(REPLICATE(CAST(N'ő' COLLATE Hungarian_Technical_CI_AS AS varchar(max)), \
+                   3) AS varchar(max)) AS hu_max, \
+                   CAST(N'日本' COLLATE Japanese_Unicode_CI_AS AS varchar(10)) AS ja, \
+                   CAST(N'日本' COLLATE Japanese_Unicode_CI_AS AS varchar(max)) AS ja_max";
+        let r = live(&p, &db, &["-Q", sql]);
+        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+        assert!(
+            r.stdout.contains(
+                "hu:varchar(10)\thu_max:varchar(max)\tja:varchar(10)\tja_max:varchar(max)\n\
+                 ő\tőőő\t日本\t日本\n"
+            ),
+            "{}",
+            r.stdout
+        );
+    }
+
     // These are only compiled, and no model of this name exists, so nothing can leave the server:
     // error 15151 is the function, as far as can be seen without a model. Older servers have no
     // such function, and each row states what they answer.
