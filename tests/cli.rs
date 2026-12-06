@@ -121,6 +121,10 @@ struct Bounded {
     took: Duration,
     /// The child was still running at the limit, and was killed.
     killed: bool,
+    /// How the kill of the child's tree went, when it was killed: `taskkill /T`'s exit and
+    /// what it said, or why it didn't start, and whether the child alone was killed after.
+    /// A descendant left holding a pipe is then told from a slow watchdog (R77).
+    tree_kill: Option<String>,
     pid: u32,
 }
 
@@ -259,6 +263,7 @@ fn try_bounded_child(
     };
     let both = [Some(&stdout), Some(&stderr)];
     let mut killed = false;
+    let mut tree_kill = None;
     let status = loop {
         let polled = if faults.status {
             Err(injected("the child's status couldn't be read"))
@@ -274,12 +279,24 @@ fn try_bounded_child(
             killed = true;
             let tree = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if !tree.is_ok_and(|status| status.success()) {
-                let _ = child.kill();
+                .stdin(Stdio::null())
+                .output();
+            let mut said = match &tree {
+                Ok(out) => format!(
+                    "taskkill /T: {}: {}{}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                Err(e) => format!("taskkill /T didn't start: {e}"),
+            };
+            if !tree.is_ok_and(|out| out.status.success()) {
+                match child.kill() {
+                    Ok(()) => said.push_str("; the child alone was killed"),
+                    Err(e) => said.push_str(&format!("; killing the child alone failed: {e}")),
+                }
             }
+            tree_kill = Some(said);
             let waited = if faults.wait {
                 Err(injected("the killed child couldn't be waited for"))
             } else {
@@ -301,6 +318,7 @@ fn try_bounded_child(
         },
         took,
         killed,
+        tree_kill,
         pid,
     })
 }
@@ -444,10 +462,18 @@ fn a_bounded_run_kills_a_child_that_never_ends() {
     );
     // Really killed, not only reported as killed: the PID is no longer listed. (This can't
     // show the wait for it: on Windows a killed process leaves the list at once.)
+    // tasklist must have succeeded for its silence to count: an account that can't list
+    // processes gets nothing on stdout too (R77).
     let listed = Command::new("tasklist")
         .args(["/FI", &format!("PID eq {}", b.pid), "/NH", "/FO", "CSV"])
         .output()
         .expect("tasklist runs");
+    assert!(
+        listed.status.success(),
+        "tasklist couldn't list the processes ({}), so the kill can't be checked: {}",
+        listed.status,
+        String::from_utf8_lossy(&listed.stderr)
+    );
     let listed = String::from_utf8_lossy(&listed.stdout);
     assert!(!listed.contains(&format!("\"{}\"", b.pid)), "{listed}");
     // sqlh under a shell, as the shell tests run it: the whole tree is killed, so no sqlh is
@@ -464,8 +490,9 @@ fn a_bounded_run_kills_a_child_that_never_ends() {
         b.took < limit + Duration::from_secs(5)
             && !b.run.stdout.contains("still held open")
             && !b.run.stderr.contains("still held open"),
-        "{:?}: {}{}",
+        "{:?} ({}): {}{}",
         b.took,
+        b.tree_kill.as_deref().unwrap_or("no kill recorded"),
         b.run.stdout,
         b.run.stderr
     );
@@ -4174,17 +4201,10 @@ impl Shell {
         };
         let sqlh_dir = exe().parent().unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
-        // Isolated from the machine's profiles and SQLCMD* variables, as `sqlh()` is.
-        for var in [
-            "SQLH_PROFILE",
-            "SQLCMDSERVER",
-            "SQLCMDDBNAME",
-            "SQLCMDUSER",
-            "SQLCMDPASSWORD",
-        ] {
-            command.env_remove(var);
-        }
-        command
+        // Isolated from the machine's profiles and SQLCMD* variables, as `sqlh()` is, before
+        // the caller's own `env` (a test's profiles file). Without the profiles file, a
+        // default profile on the machine answered first (R76).
+        isolated(&mut command)
             .current_dir(dir)
             .env("PATH", format!("{};{path}", sqlh_dir.display()))
             .envs(env.iter().map(|(k, v)| (k, v)))
@@ -9637,6 +9657,61 @@ mod live {
     }
 
     // What the guard's refusal of `AI_GENERATE_EMBEDDINGS` goes by (decision 55, DESIGN.md §7).
+    // U6 (upstream-issues.md): SQL Server stores bytes that aren't UTF-8 in a UTF-8 collation's
+    // `varchar` as given, and mssql-tds 0.4.0 panicked decoding a short one (exit 10, an
+    // internal error, reproduced 2026-12-02); `varchar(max)` went through sqlh's own cutter,
+    // which replaced them. Both now read U+FFFD. UTF-8 collations came with SQL Server 2019 (15),
+    // so 2016 answers error 448, an invalid collation.
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn malformed_utf8_in_a_utf8_collation_reads_as_a_replacement_character() {
+        let (p, db) = target();
+        let server = Live::server(&p, &db);
+        let sql = "CREATE TABLE #t (a varchar(10) COLLATE Latin1_General_100_CI_AS_SC_UTF8, \
+                   m varchar(max) COLLATE Latin1_General_100_CI_AS_SC_UTF8);\n\
+                   INSERT #t VALUES (0x41FF42, 0x41FF42);\n\
+                   SELECT a, m FROM #t;";
+        let r = live(&p, &db, &["-Q", sql]);
+        if server_major(&*server) >= 15 {
+            assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+            assert!(
+                r.stdout
+                    .contains("a:varchar(10)\tm:varchar(max)\nA\u{fffd}B\tA\u{fffd}B\n"),
+                "{}",
+                r.stdout
+            );
+        } else {
+            assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+            assert!(r.stdout.contains("-- error 448 "), "{}", r.stdout);
+        }
+    }
+
+    // mssql-tds 0.4.0 decoded a collation whose LCID was missing from its table as Windows-1252,
+    // so 0.2.1 showed Hungarian_Technical's `ő` (0xF5 in code page 1250) as `õ` and
+    // Japanese_Unicode's text as mojibake, short values and `varchar(max)` alike, on 2025 and
+    // 2016 (2026-12-05). 0.5.0 resolves the code page from the sort ID and LCID first
+    // (driver-0.5.0.md, Collations).
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn collations_beyond_the_old_lcid_table_read_in_their_own_code_page() {
+        let (p, db) = target();
+        let sql = "SELECT CAST(N'ő' COLLATE Hungarian_Technical_CI_AS AS varchar(10)) AS hu, \
+                   CAST(REPLICATE(CAST(N'ő' COLLATE Hungarian_Technical_CI_AS AS varchar(max)), \
+                   3) AS varchar(max)) AS hu_max, \
+                   CAST(N'日本' COLLATE Japanese_Unicode_CI_AS AS varchar(10)) AS ja, \
+                   CAST(N'日本' COLLATE Japanese_Unicode_CI_AS AS varchar(max)) AS ja_max";
+        let r = live(&p, &db, &["-Q", sql]);
+        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+        assert!(
+            r.stdout.contains(
+                "hu:varchar(10)\thu_max:varchar(max)\tja:varchar(10)\tja_max:varchar(max)\n\
+                 ő\tőőő\t日本\t日本\n"
+            ),
+            "{}",
+            r.stdout
+        );
+    }
+
     // These are only compiled, and no model of this name exists, so nothing can leave the server:
     // error 15151 is the function, as far as can be seen without a model. Older servers have no
     // such function, and each row states what they answer.

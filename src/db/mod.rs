@@ -446,8 +446,8 @@ fn fire(root: &Mutex<Option<CancelHandle>>, cause: &AtomicU8, which: u8) {
 
 /// sqlh's own `-t` for one batch (R15): a monotonic deadline from the moment the batch is
 /// sent, enforced here and not by the driver, whose `timeout_secs` counts only the request's send
-/// and the time its transport reads wait (0.4.0), and so never expires for data that is already
-/// in the buffer, or for work sqlh does between reads (DESIGN.md §4.4).
+/// and the time its transport reads wait (0.4.0, 0.5.0), and so never expires for data that is
+/// already in the buffer, or for work sqlh does between reads (DESIGN.md §4.4).
 ///
 /// It is enforced three ways, because each covers what the others cannot: a timer task fires
 /// the cancel while the batch waits for the server or for the reader; `tick` and `slice` look
@@ -697,7 +697,7 @@ impl Session {
                 Some(&cancel.handle),
             )
         });
-        // The driver drops a pending attempt itself when its handle is cancelled (0.2.0 to 0.4.0
+        // The driver drops a pending attempt itself when its handle is cancelled (0.2.0 to 0.5.0
         // wrap the whole connect in `run_until_cancelled`; with this race removed, a cancel during a
         // TCP attempt and during a login each ended the run within 100 ms). Racing sqlh's own
         // flag keeps the cancel independent of that. Dropping an attempt closes the socket, and
@@ -801,7 +801,7 @@ fn client_context(
     } else {
         ApplicationIntent::ReadWrite
     };
-    // Always explicit (owner decision 40): mssql-tds's `None` (0.3.0, 0.4.0) takes its own
+    // Always explicit (owner decision 40): mssql-tds's `None` (0.3.0 to 0.5.0) takes its own
     // default, which is on, or MSSQL_RS_MULTISUBNET_FAILOVER_DEFAULT, so a connect without
     // -M would race its addresses in parallel and its timeout would become exit 4. sqlh
     // keeps sqlcmd's rule: one address after another unless -M.
@@ -825,9 +825,9 @@ const WSAEADDRINUSE: i32 = 10048;
 fn port_held(error: &TdsError) -> bool {
     match error {
         TdsError::Io(io) => io.raw_os_error() == Some(WSAEADDRINUSE),
-        // Under -M, mssql-tds 0.4.0's race of the addresses keeps only the last failure, as text
-        // (parallel_connect.rs: `All parallel connection attempts failed ... Last error: {e}`),
-        // and an OS error's text ends with its code.
+        // Under -M, mssql-tds's race of the addresses (0.4.0, 0.5.0) keeps only the last failure,
+        // as text (parallel_connect.rs: `All parallel connection attempts failed ... Last error:
+        // {e}`), and an OS error's text ends with its code.
         TdsError::ConnectionError(text) => {
             text.starts_with("All parallel connection attempts failed")
                 && text.ends_with("(os error 10048)")
@@ -1493,7 +1493,7 @@ fn runtime_error(error: TdsError) -> DbError {
 ///
 /// Local names keep the driver's order (shared memory, TCP, a local pipe), which never reaches
 /// SMB. A protocol, a pipe path or LocalDB passes through as written. An IPv6 address gets
-/// `tcp:` like a name, with or without a port or an instance: the driver (0.4.0) splits a
+/// `tcp:` like a name, with or without a port or an instance: the driver (0.4.0, 0.5.0) splits a
 /// protocol off at the first colon, and an address's first group is never one. Other text with a
 /// colon, such as `db01:1433`, is no name a host answers to, and the driver fails on it at once.
 fn data_source(server: &str) -> Cow<'_, str> {
@@ -1523,7 +1523,7 @@ fn looks_like_ipv6(host: &str) -> bool {
     host.contains("::") || host.matches(':').count() > 1
 }
 
-/// Splits a protocol prefix from the rest, the way the driver does (0.4.0,
+/// Splits a protocol prefix from the rest, the way the driver does (0.4.0, 0.5.0,
 /// `datasource_parser.rs`, `parse_protocol`): at the first colon, for `tcp`, `np`, `lpc` or
 /// `admin` in any case, whatever follows, so `np:::1` is a pipe to `::1` and `np:2001:db8::5\SALES`
 /// a pipe to that address (driver-0.4.0.md §1.2). Anything else, such as `http:db01` or an IPv6
@@ -1545,7 +1545,7 @@ fn split_protocol(server: &str) -> (Option<&'static str>, &str) {
 /// pipe is refused before anything connects, whether the server came from `-S`, `SQLCMDSERVER`
 /// or a profile, and whether it is `np:host`, `np:host\instance`, or a UNC pipe path
 /// (`\\host\pipe\sql\query`) with any prefix: the driver reads a UNC path as a pipe even after
-/// `tcp:`. The host may be an IPv6 address: 0.4.0 splits `np:` off one (`split_protocol`).
+/// `tcp:`. The host may be an IPv6 address: 0.4.0 and 0.5.0 split `np:` off one (`split_protocol`).
 ///
 /// Local pipes stay: `np:` with `.`, `(local)`, `localhost`, `127.0.0.1`, `::1` or this
 /// computer's name, a UNC path to one of those (`\\.\pipe\...`), `lpc:` (shared memory, which
@@ -1639,8 +1639,8 @@ fn connect_error(error: TdsError, options: &ConnectOptions) -> DbError {
     };
     let target = format!("{} ({auth}, encrypt {encrypt})", options.server);
     let (detail, hint) = match &error {
-        // Under -M, mssql-tds's race of every address (0.3.0, 0.4.0) ends at the TCP limit, -l, with
-        // its own "Connection timeout: ..." (parallel_connect.rs). That is no address
+        // Under -M, mssql-tds's race of every address (0.3.0 to 0.5.0) ends at the TCP limit, -l,
+        // with its own "Connection timeout: ..." (parallel_connect.rs). That is no address
         // answering, as an unreachable one is without -M (exit 2), not a login that didn't
         // finish (found in review, 2026-10-31).
         TdsError::TimeoutError(_)
@@ -1730,7 +1730,7 @@ fn connect_error(error: TdsError, options: &ConnectOptions) -> DbError {
         _ => (error.to_string(), ""),
     };
     // The direct Schannel path's errors carry SSPI status names in their text, which say more
-    // than the variant: 0.4.0 reports them as `TlsHandshakeError`, 0.3.0 as generic errors.
+    // than the variant: 0.4.0 and later report them as `TlsHandshakeError`, 0.3.0 as generic ones.
     // A failure to set up Schannel's credentials on this machine, after TCP (and, below strict,
     // the prelogin) but before the login is sent (R62), isn't the server's certificate, so
     // neither -C nor -No is the advice: on Windows Server 2016 the driver's `SCH_CREDENTIALS`
@@ -2630,8 +2630,8 @@ mod tests {
             DbError::Connect(words) => words,
             other => panic!("{other:?}"),
         };
-        // The direct Schannel path's form in mssql-tds 0.4.0; its status name is matched by its
-        // text (`tls_hint`).
+        // The direct Schannel path's form in mssql-tds 0.4.0 and 0.5.0; its status name is
+        // matched by its text (`tls_hint`).
         let untrusted = || TdsError::TlsHandshakeError {
             source: Box::new(std::io::Error::other(
                 "InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT (status=0x80090325)",
@@ -4072,7 +4072,7 @@ pub(crate) mod fake_server {
     // recovery (FeatureExt 0x01), so the driver can't log in again behind sqlh's back, and
     // multi-subnet failover is set by sqlh itself (off without -M), never the driver's default.
     // The login does ask for DNS caching (0x0B) and Enhanced Routing (0x0F), which mssql-tds
-    // always advertises (0.3.0, 0.4.0; decisions 42 and 43).
+    // always advertises (0.3.0 to 0.5.0; decisions 42 and 43).
     #[test]
     fn the_login_asks_for_no_session_recovery_and_failover_is_sqlhs_own() {
         let (port, seen) = serve_login(login_reply());
@@ -4239,6 +4239,40 @@ pub(crate) mod fake_server {
                     Value::Text("[0.1,2,-3.5,65504]".into())
                 ],
                 vec![Value::Null, Value::Null],
+            ]
+        );
+    }
+
+    // U6 (upstream-issues.md): a short `varchar` under a UTF-8 collation is decoded whole by
+    // `SqlString::to_utf8_string` (value.rs), which in 0.4.0 unwrapped `String::from_utf8` and
+    // panicked on bytes SQL Server stores as given (`INSERT ... VALUES (0x41FF42)`), exit 10.
+    // 0.5.0 replaces them, as the PLP path (stream.rs) already did for `varchar(max)`.
+    #[test]
+    fn malformed_utf8_in_a_short_varchar_is_replaced_not_a_panic() {
+        // BIGVARCHAR (0xA7) of 10 bytes, collation info 0x0400_0409 (LCID 0x0409, fUTF8 0x40
+        // in the flags byte), sort id 0, named v.
+        let mut reply = vec![
+            0x81, 1, 0, 0, 0, 0, 0, 1, 0, 0xa7, 10, 0, 0x09, 0x04, 0, 0x04, 0,
+        ];
+        reply.extend([1, b'v', 0]);
+        for value in [&b"A\xffB"[..], "é€😀".as_bytes()] {
+            reply.push(0xd1);
+            reply.extend(u16::try_from(value.len()).unwrap().to_le_bytes());
+            reply.extend(value);
+        }
+        reply.extend(done(2));
+        let ran = run_once(
+            serve(Script::Reply(reply)),
+            "SELECT v".into(),
+            Counting::EXACT,
+            Kept::default(),
+        );
+        assert!(ran.outcome.is_ok(), "{:?}", ran.outcome);
+        assert_eq!(
+            ran.sink.rows,
+            [
+                vec![Value::Text("A\u{fffd}B".into())],
+                vec![Value::Text("é€😀".into())],
             ]
         );
     }
