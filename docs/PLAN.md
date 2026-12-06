@@ -766,6 +766,18 @@ December 5, 2026. Codex (`gpt-6.2-astra`), in a T3 thread of its own on a worktr
 - **R80 (P3), the release record:** the collation change is 18 LCIDs, not the eight named (now examples), 1258 isn't new to 0.4.0's decoder, the paired and the check's sizes are each kept with their own build, and `sqlh mcp`'s end under the old panic is the panic hook's exit 10, read in the source. **Fixed** in driver-0.5.0.md §2.1–§2.2, upstream-issues.md U6 and this section.
 - **Fix verification:** self-verified under decision 52 (tests, a CI script and docs; listed in the next brief). `scripts/check.ps1 -Live` on both servers, first run each, nothing failed or retried: 2025 in 353 s, 2016 SP3 in 206 s; each 543 unit, 132 and 125 process, 97 and 90 live tests, the CI filter's tests; the exe unchanged, 3,136,512 bytes. The filter's mutants (the three-dot form back; any status allowed) each fail its tests. R77's new messages weren't seen failing: no account here lacks the right to list processes.
 
+### 0.2.2 release (version set 2026-12-06; decision 105)
+
+What it carries over 0.2.1 (`v0.2.1`, `3617e5e`): mssql-tds 0.5.0 (PR #30), with its two fixes to what sqlh shows, U6's exit 10 on malformed UTF-8 in a short `varchar` or a `sql_variant` and collations the old LCID table decoded as Windows-1252 (driver-0.5.0.md §2), reviewed (0.2.2 external review, above); and, outside the exe, decisions 103 and 104 (R78 and R79 amending 104), the R76 and R77 test fixes, the mintty test's race (PR #31) and the records. A patch release: no flag, format or contract change (AGENTS.md, Layout); shown text changes only where it was wrong (the review's judgment 1).
+
+- **The version:** `Cargo.toml` and `Cargo.lock` to 0.2.2 (`release-0.2.2`). `scripts/check.ps1` passed; the exe is unchanged at 3,136,512 bytes and reports `sqlh 0.2.2-local`.
+- **Then, as for 0.2.1:**
+  1. the release dispatch on `main` at the bump's merge commit, its run id and commit recorded;
+  2. the tag `v0.2.2`, annotated, pushed once on that commit, on the owner's word;
+  3. AppVeyor's certification of the tag's own run (started after it finishes, each job checked for the run id, since the script picks the commit's newest successful run);
+  4. the draft's signature, sums and versions checked; VirusTotal on the tag's `sqlh.exe` and zip by SHA-256 (decision 103);
+  5. the release notes, README headlines, `docs/agent-features.md` and `--help` fact-checked by a separate agent against `v0.2.2`; then publishing, on the owner's word.
+
 ### Phase 7: evidence-based evaluations (VISION priority 5)
 
 Exact row counts (from plan-history.md 2.6 and real sessions), the Windows 10 / Windows Server 2016 client floor (the SQL Server 2016 floor is decided: decision 49; measured 2026-11-08 on AppVeyor: Server 2016 runs every process test but can't connect over TLS, since the driver needs Windows 10 1809 / Server 2019 for it, upstream-issues.md U12), the md format, and what SmartScreen and antivirus make of the signed exe on locked-down workstations (the signing itself is plan-history.md 3.6). Agent trial 3 ran on 2026-10-21 (plan-history.md 5.6) and covered the row and value limits; its timeout trial is still open. Whether the count budgets (250 ms, and decision 45's 5 s) are right now comes from real sessions as well as trials: the first real-environment feedback (2026-10-31, MCP client feedback above) produced decision 45.
