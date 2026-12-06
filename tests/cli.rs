@@ -3066,7 +3066,11 @@ fn wide_text_without_a_usable_bom_is_a_usage_error() {
 // F13 (plan-history.md §1): Git Bash's mintty gives a program a pipe named `msys-<hex>-pty<n>-...`,
 // which Rust's `IsTerminal` takes for a terminal but which has no console mode, so echo can't be
 // turned off. `profiles add` must refuse to prompt there, and read nothing. PowerShell makes the
-// pipe, so no unsafe code is needed here; it offers a line that must never be read.
+// pipe, so no unsafe code is needed here; it offers a line that must never be read. sqlh can
+// open the pipe, refuse and exit before PowerShell waits for it, and `WaitForConnection` then
+// throws "The pipe is being closed" (ERROR_NO_DATA), which ended the script before its `exit`
+// (exit 0; CI on `main`, 2026-12-06, reproduced with a pause before the wait). So the wait is in
+// a `try`, as the write is: either way sqlh's own exit code and output decide.
 #[cfg(windows)]
 #[test]
 fn a_mintty_terminal_gets_no_password_prompt() {
@@ -3078,7 +3082,7 @@ fn a_mintty_terminal_gets_no_password_prompt() {
         "$server = [IO.Pipes.NamedPipeServerStream]::new('{pipe}', [IO.Pipes.PipeDirection]::Out); \
          $p = Start-Process cmd.exe -ArgumentList '/d', '/c', '\"\"{exe}\" profiles add probe -S \
          127.0.0.1,1 -U someone < \\\\.\\pipe\\{pipe} > \"{out}\" 2>&1\"' -NoNewWindow -PassThru; \
-         $h = $p.Handle; $server.WaitForConnection(); \
+         $h = $p.Handle; try {{ $server.WaitForConnection() }} catch {{ }}; \
          try {{ $w = [IO.StreamWriter]::new($server); $w.AutoFlush = $true; \
          $w.Write(\"not-a-password-canary`r`n\") }} catch {{ }}; \
          if (-not $p.WaitForExit(60000)) {{ $p.Kill(); exit 99 }}; exit $p.ExitCode",
