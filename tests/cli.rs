@@ -121,6 +121,10 @@ struct Bounded {
     took: Duration,
     /// The child was still running at the limit, and was killed.
     killed: bool,
+    /// How the kill of the child's tree went, when it was killed: `taskkill /T`'s exit and
+    /// what it said, or why it didn't start, and whether the child alone was killed after.
+    /// A descendant left holding a pipe is then told from a slow watchdog (R77).
+    tree_kill: Option<String>,
     pid: u32,
 }
 
@@ -259,6 +263,7 @@ fn try_bounded_child(
     };
     let both = [Some(&stdout), Some(&stderr)];
     let mut killed = false;
+    let mut tree_kill = None;
     let status = loop {
         let polled = if faults.status {
             Err(injected("the child's status couldn't be read"))
@@ -274,12 +279,24 @@ fn try_bounded_child(
             killed = true;
             let tree = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if !tree.is_ok_and(|status| status.success()) {
-                let _ = child.kill();
+                .stdin(Stdio::null())
+                .output();
+            let mut said = match &tree {
+                Ok(out) => format!(
+                    "taskkill /T: {}: {}{}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                Err(e) => format!("taskkill /T didn't start: {e}"),
+            };
+            if !tree.is_ok_and(|out| out.status.success()) {
+                match child.kill() {
+                    Ok(()) => said.push_str("; the child alone was killed"),
+                    Err(e) => said.push_str(&format!("; killing the child alone failed: {e}")),
+                }
             }
+            tree_kill = Some(said);
             let waited = if faults.wait {
                 Err(injected("the killed child couldn't be waited for"))
             } else {
@@ -301,6 +318,7 @@ fn try_bounded_child(
         },
         took,
         killed,
+        tree_kill,
         pid,
     })
 }
@@ -444,10 +462,18 @@ fn a_bounded_run_kills_a_child_that_never_ends() {
     );
     // Really killed, not only reported as killed: the PID is no longer listed. (This can't
     // show the wait for it: on Windows a killed process leaves the list at once.)
+    // tasklist must have succeeded for its silence to count: an account that can't list
+    // processes gets nothing on stdout too (R77).
     let listed = Command::new("tasklist")
         .args(["/FI", &format!("PID eq {}", b.pid), "/NH", "/FO", "CSV"])
         .output()
         .expect("tasklist runs");
+    assert!(
+        listed.status.success(),
+        "tasklist couldn't list the processes ({}), so the kill can't be checked: {}",
+        listed.status,
+        String::from_utf8_lossy(&listed.stderr)
+    );
     let listed = String::from_utf8_lossy(&listed.stdout);
     assert!(!listed.contains(&format!("\"{}\"", b.pid)), "{listed}");
     // sqlh under a shell, as the shell tests run it: the whole tree is killed, so no sqlh is
@@ -464,8 +490,9 @@ fn a_bounded_run_kills_a_child_that_never_ends() {
         b.took < limit + Duration::from_secs(5)
             && !b.run.stdout.contains("still held open")
             && !b.run.stderr.contains("still held open"),
-        "{:?}: {}{}",
+        "{:?} ({}): {}{}",
         b.took,
+        b.tree_kill.as_deref().unwrap_or("no kill recorded"),
         b.run.stdout,
         b.run.stderr
     );
@@ -4174,17 +4201,10 @@ impl Shell {
         };
         let sqlh_dir = exe().parent().unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
-        // Isolated from the machine's profiles and SQLCMD* variables, as `sqlh()` is.
-        for var in [
-            "SQLH_PROFILE",
-            "SQLCMDSERVER",
-            "SQLCMDDBNAME",
-            "SQLCMDUSER",
-            "SQLCMDPASSWORD",
-        ] {
-            command.env_remove(var);
-        }
-        command
+        // Isolated from the machine's profiles and SQLCMD* variables, as `sqlh()` is, before
+        // the caller's own `env` (a test's profiles file). Without the profiles file, a
+        // default profile on the machine answered first (R76).
+        isolated(&mut command)
             .current_dir(dir)
             .env("PATH", format!("{};{path}", sqlh_dir.display()))
             .envs(env.iter().map(|(k, v)| (k, v)))

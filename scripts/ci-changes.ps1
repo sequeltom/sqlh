@@ -6,9 +6,15 @@
 .DESCRIPTION
     .github/workflows/ci.yml runs it first, on Linux, and skips the Windows `check` job when it
     answers `false`; GitHub counts a job skipped by its condition as passed, so branch
-    protection's required `check` still reports. Everything else runs the check: a file not
-    on the list below, a rename (both sides are listed), a base or head that isn't a commit id
-    (a new branch's push), and any failure of git. A file leaves the list the moment anything
+    protection's required `check` still reports. Only edits to existing listed files skip
+    (R79): a skipped run also skips the Windows checkout, so a file added, deleted or turned
+    into another type, even a listed one, runs the check, since a new name Windows can't check
+    out would otherwise pass. Everything else runs it too: a file not on the list below, a
+    rename (both sides are listed, an addition and a deletion), a base or head that isn't a
+    commit id (a new branch's push), and any failure of git. The two commits are compared as
+    they are, not from their merge base (R78): a push that isn't a fast-forward then lists
+    what the old tip had and the new one lacks, and a pull request whose base has moved lists
+    more files, never fewer. A file leaves the list the moment anything
     reads it; scripts/ci-changes.tests.ps1, run by scripts/check.ps1, fails if a listed file is
     read in the usual ways. docs/schema-commands.md is not on it: two tests compare its SQL
     with the code.
@@ -39,11 +45,14 @@ $script:Unread = @(
 )
 $script:UnreadDirs = @('docs/history/', 'docs/notes/')
 
-# Paths as git prints them, with forward slashes; compared exactly, as git's are.
-function Test-NeedsCheck([string[]]$Files) {
+# `git diff --name-status` lines, `<status><TAB><path>`, paths with forward slashes, compared
+# exactly, as git's are. Only `M` skips; `A`, `D`, `T` and anything git may add run the check.
+function Test-NeedsCheck([string[]]$Changes) {
     # Nothing listed isn't a change to trust.
-    if (-not $Files) { return $true }
-    foreach ($file in $Files) {
+    if (-not $Changes) { return $true }
+    foreach ($change in $Changes) {
+        $status, $file = $change -split "`t", 2
+        if ($status -cne 'M' -or -not $file) { return $true }
         if ($script:Unread -ccontains $file) { continue }
         if (@($script:UnreadDirs | Where-Object { $file.StartsWith($_, [StringComparison]::Ordinal) }).Count) { continue }
         return $true
@@ -58,14 +67,15 @@ function Get-NeedsCheck([string]$Base, [string]$Head) {
         Write-Host "no base to compare with ('$Base'...'$Head'): the check runs"
         return $true
     }
-    # --no-renames lists both sides of a rename, so a file moved out of src/ still counts.
-    $files = @(git diff --name-only --no-renames "$Base...$Head" 2>$null)
+    # --no-renames lists both sides of a rename, so a file moved out of src/ still counts. Two
+    # endpoints, not `Base...Head` (R78).
+    $changes = @(git diff --name-status --no-renames $Base $Head 2>$null)
     if ($LASTEXITCODE) {
         Write-Host "git diff failed (exit $LASTEXITCODE): the check runs"
         return $true
     }
-    $needs = Test-NeedsCheck $files
-    Write-Host "$($files.Count) changed file(s): $($files -join ', ')"
+    $needs = Test-NeedsCheck $changes
+    Write-Host "$($changes.Count) changed file(s): $(($changes -replace "`t", ' ') -join ', ')"
     Write-Host $(if ($needs) { 'something the check reads changed: the check runs' } else { 'only files nothing reads changed: the check is skipped' })
     $needs
 }

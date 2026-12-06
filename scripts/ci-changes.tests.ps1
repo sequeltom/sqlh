@@ -11,22 +11,33 @@ function Expect([string]$name, $actual, $expected) {
     if ("$actual" -cne "$expected") { $wrong.Add("${name}: got '$actual', expected '$expected'") }
 }
 
-# What a change runs.
+# What a change runs: `git diff --name-status` lines, an edit (`M`) unless a case says.
+function M([string[]]$paths) { $paths | ForEach-Object { "M`t$_" } }
 $cases = @(
-    @{ Case = 'the plan alone'; Files = @('docs/PLAN.md'); Needs = $false }
-    @{ Case = 'every listed file and a note'; Files = @('AGENTS.md', 'CLAUDE.md', 'README.md', 'CONTRIBUTING.md', 'SECURITY.md', '.github/copilot-instructions.md', 'docs/PLAN.md', 'docs/VISION.md', 'docs/agent-features.md', 'docs/history/plan-history.md', 'docs/notes/driver-0.5.0.md'); Needs = $false }
-    @{ Case = 'a doc and code'; Files = @('docs/PLAN.md', 'src/schema.rs'); Needs = $true }
-    @{ Case = 'schema-commands.md, which tests read'; Files = @('docs/schema-commands.md'); Needs = $true }
-    @{ Case = 'DESIGN.md'; Files = @('docs/DESIGN.md'); Needs = $true }
-    @{ Case = 'the workflow itself'; Files = @('.github/workflows/ci.yml'); Needs = $true }
-    @{ Case = 'this script'; Files = @('scripts/ci-changes.ps1'); Needs = $true }
-    @{ Case = 'a listed name in another folder'; Files = @('src/README.md'); Needs = $true }
-    @{ Case = 'another case'; Files = @('docs/plan.md'); Needs = $true }
-    @{ Case = 'a name that only starts like a listed folder'; Files = @('docs/notes-old.md'); Needs = $true }
-    @{ Case = 'a backslash path'; Files = @('docs\PLAN.md'); Needs = $true }
-    @{ Case = 'nothing'; Files = @(); Needs = $true }
+    @{ Case = 'the plan alone'; Changes = @(M 'docs/PLAN.md'); Needs = $false }
+    @{ Case = 'every listed file and a note'; Changes = @(M 'AGENTS.md', 'CLAUDE.md', 'README.md', 'CONTRIBUTING.md', 'SECURITY.md', '.github/copilot-instructions.md', 'docs/PLAN.md', 'docs/VISION.md', 'docs/agent-features.md', 'docs/history/plan-history.md', 'docs/notes/driver-0.5.0.md'); Needs = $false }
+    @{ Case = 'a doc and code'; Changes = @(M 'docs/PLAN.md', 'src/schema.rs'); Needs = $true }
+    @{ Case = 'schema-commands.md, which tests read'; Changes = @(M 'docs/schema-commands.md'); Needs = $true }
+    @{ Case = 'DESIGN.md'; Changes = @(M 'docs/DESIGN.md'); Needs = $true }
+    @{ Case = 'the workflow itself'; Changes = @(M '.github/workflows/ci.yml'); Needs = $true }
+    @{ Case = 'this script'; Changes = @(M 'scripts/ci-changes.ps1'); Needs = $true }
+    @{ Case = 'a listed name in another folder'; Changes = @(M 'src/README.md'); Needs = $true }
+    @{ Case = 'another case'; Changes = @(M 'docs/plan.md'); Needs = $true }
+    @{ Case = 'a name that only starts like a listed folder'; Changes = @(M 'docs/notes-old.md'); Needs = $true }
+    @{ Case = 'a backslash path'; Changes = @(M 'docs\PLAN.md'); Needs = $true }
+    @{ Case = 'nothing'; Changes = @(); Needs = $true }
+    # R79: a skip skips the Windows checkout too, so a new or vanished path runs the check.
+    @{ Case = 'a note added'; Changes = @("A`tdocs/notes/new.md"); Needs = $true }
+    @{ Case = 'a note with a name Windows reserves'; Changes = @("A`tdocs/notes/aux.md"); Needs = $true }
+    @{ Case = 'a listed file deleted'; Changes = @("D`tdocs/VISION.md"); Needs = $true }
+    @{ Case = 'a listed file turned into a link'; Changes = @("T`tREADME.md"); Needs = $true }
+    @{ Case = 'a rename within the notes, as --no-renames lists it'; Changes = @("D`tdocs/notes/a.md", "A`tdocs/notes/b.md"); Needs = $true }
+    @{ Case = 'an edit and an addition'; Changes = @((M 'docs/PLAN.md') + "A`tdocs/history/x.md"); Needs = $true }
+    @{ Case = 'a status git may add'; Changes = @("X`tdocs/PLAN.md"); Needs = $true }
+    @{ Case = 'a line with no path'; Changes = @('M'); Needs = $true }
+    @{ Case = 'a line with no tab'; Changes = @('M docs/PLAN.md'); Needs = $true }
 )
-foreach ($c in $cases) { Expect "Test-NeedsCheck, $($c.Case)" (Test-NeedsCheck $c.Files) $c.Needs }
+foreach ($c in $cases) { Expect "Test-NeedsCheck, $($c.Case)" (Test-NeedsCheck $c.Changes) $c.Needs }
 
 # The whole decision, with git replaced. It records its arguments, and answers with the
 # files and exit code a case sets.
@@ -48,17 +59,53 @@ function Decide([string]$base, [string]$head, [string[]]$files = @(), [int]$exit
         Get-NeedsCheck $base $head 6>$null
     }
 }
-Expect 'docs only' (Decide $a $b @('docs/PLAN.md')) $false
-Expect 'git asked for both sides of renames, from the merge base' $script:gitArgs "diff --name-only --no-renames $a...$b"
-Expect 'code' (Decide $a $b @('docs/PLAN.md', 'src/main.rs')) $true
-Expect 'git failed' (Decide $a $b @('docs/PLAN.md') 128) $true
+Expect 'docs only' (Decide $a $b @(M 'docs/PLAN.md')) $false
+Expect 'git asked for statuses and both sides of renames, between the two commits (R78)' $script:gitArgs "diff --name-status --no-renames $a $b"
+Expect 'code' (Decide $a $b @(M 'docs/PLAN.md', 'src/main.rs')) $true
+Expect 'a doc added' (Decide $a $b @("A`tdocs/notes/new.md")) $true
+Expect 'git failed' (Decide $a $b @(M 'docs/PLAN.md') 128) $true
 Expect 'nothing changed' (Decide $a $b @()) $true
-Expect "a new branch's push" (Decide ('0' * 40) $b @('docs/PLAN.md')) $true
+Expect "a new branch's push" (Decide ('0' * 40) $b @(M 'docs/PLAN.md')) $true
 Expect 'git not asked for a new branch' "$script:gitArgs" ''
-Expect 'no base' (Decide '' $b @('docs/PLAN.md')) $true
-Expect 'a base that is not a commit id' (Decide 'main; rm -rf /' $b @('docs/PLAN.md')) $true
+Expect 'no base' (Decide '' $b @(M 'docs/PLAN.md')) $true
+Expect 'a base that is not a commit id' (Decide 'main; rm -rf /' $b @(M 'docs/PLAN.md')) $true
 Expect 'git not asked for it' "$script:gitArgs" ''
-Expect 'an uppercase commit id' (Decide $a ('B' * 40) @('docs/PLAN.md')) $true
+Expect 'an uppercase commit id' (Decide $a ('B' * 40) @(M 'docs/PLAN.md')) $true
+
+# Real git, in a repository of its own: two tips that diverged from one base, one with a code
+# change and one with an edit to the plan. A push from the code tip to the docs tip (not a
+# fast-forward) loses the code: from the merge base it would list only the plan and skip
+# (R78). Also what git's own statuses do to the decision (R79).
+$repo = Join-Path ([IO.Path]::GetTempPath()) "sqlh-ci-changes-$PID"
+try {
+    New-Item -ItemType Directory $repo | Out-Null
+    Push-Location $repo
+    function Commit([string]$message) {
+        git add -A
+        git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m $message
+        (git rev-parse HEAD).Trim()
+    }
+    git init -q
+    New-Item -ItemType Directory docs, src | Out-Null
+    Set-Content docs/PLAN.md 'plan'
+    Set-Content src/a.rs 'fn a() {}'
+    $base = Commit 'base'
+    Set-Content src/a.rs 'fn a() { 1; }'
+    $codeTip = Commit 'code'
+    git checkout -q $base
+    Set-Content docs/PLAN.md 'plan, edited'
+    $docsTip = Commit 'docs'
+    New-Item -ItemType Directory docs/notes | Out-Null
+    Set-Content docs/notes/new.md 'note'
+    $noteTip = Commit 'a new note'
+    Expect 'git: an edit to the plan' (Get-NeedsCheck $base $docsTip 6>$null) $false
+    Expect 'git: a push that rewinds code away' (Get-NeedsCheck $codeTip $docsTip 6>$null) $true
+    Expect 'git: a new note' (Get-NeedsCheck $docsTip $noteTip 6>$null) $true
+}
+finally {
+    Pop-Location
+    Remove-Item -Recurse -Force $repo -ErrorAction SilentlyContinue
+}
 
 # The guard: nothing check.ps1 runs reads a listed file or folder, in the usual ways. A quoted
 # file name in code, tests, the build or the scripts; a folder joined or included in Rust; a
