@@ -122,7 +122,7 @@ struct Bounded {
     /// The child was still running at the limit, and was killed.
     killed: bool,
     /// How the kill of the child's tree went, when it was killed: `taskkill /T`'s exit and
-    /// what it said, or why it didn't start, and whether the child alone was killed after.
+    /// what it said, or why running it failed, and whether the child alone was killed after.
     /// A descendant left holding a pipe is then told from a slow watchdog (R77).
     tree_kill: Option<String>,
     pid: u32,
@@ -288,7 +288,8 @@ fn try_bounded_child(
                     String::from_utf8_lossy(&out.stdout).trim(),
                     String::from_utf8_lossy(&out.stderr).trim()
                 ),
-                Err(e) => format!("taskkill /T didn't start: {e}"),
+                // `output` fails on reading or waiting as well as on starting (R83).
+                Err(e) => format!("taskkill /T failed: {e}"),
             };
             if !tree.is_ok_and(|out| out.status.success()) {
                 match child.kill() {

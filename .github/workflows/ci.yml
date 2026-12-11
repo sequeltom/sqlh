@@ -37,9 +37,11 @@ jobs:
     - name: Decide
       id: decide
       shell: pwsh
+      # The head is the commit `check` would test: for a pull request, the merge GitHub made
+      # of it into its base, not the branch's head (R82).
       env:
         CI_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        CI_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        CI_HEAD: ${{ github.sha }}
       run: ./scripts/ci-changes.ps1
 
   check:
