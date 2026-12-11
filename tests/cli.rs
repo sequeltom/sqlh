@@ -14394,6 +14394,154 @@ mod live {
         );
     }
 
+    // Phase 6 slice 3, read list round 2 (decision 26(a), DESIGN.md §7): each read runs inside
+    // the read-only wrapper, as the owner's login (sysadmin), on SQL Server 2025 and 2016 SP3,
+    // and the wrapper is still open at the end (a read that rolled it back would stop the run,
+    // and the last batch reads @@TRANCOUNT). RESTORE's reads go to a file the server doesn't
+    // have: the guard lets them through and the server's error leaves the wrapper open; a real
+    // backup was read by command-categories.md §10 item 2 only.
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn round_two_reads_run_read_only_inside_the_wrapper() {
+        let (p, db) = target();
+        let probe = Probe::create(&p, &db);
+        let t = &probe.name;
+        let dir = OwnScratch::new("round_two_reads");
+        let file = dir.0.join("input.sql");
+        let reads = format!(
+            "EXEC sp_helplogins\nGO\nEXEC sp_helpserver\nGO\nEXEC sp_helplinkedsrvlogin\nGO\n\
+             EXEC sp_helpsrvrole\nGO\nEXEC sp_helpsrvrolemember\nGO\nEXEC sp_helpntgroup\nGO\n\
+             EXEC sp_dbfixedrolepermission\nGO\nEXEC sp_srvrolepermission\nGO\n\
+             EXEC sp_linkedservers\nGO\nEXEC sp_autostats N'{t}'\nGO\n\
+             EXEC sp_spaceused N'{t}', 'false'\nGO\n\
+             EXEC sp_spaceused @objname = N'{t}', @updateusage = N'FALSE'\nGO\n\
+             EXEC sp_change_users_login 'Report'\nGO\n\
+             EXEC sp_server_diagnostics @repeat_interval = 0\nGO\n\
+             EXEC msdb.dbo.sp_help_job\nGO\nEXEC msdb.dbo.sp_help_jobactivity\nGO\n\
+             EXEC msdb.dbo.sp_help_jobhistory\nGO\nEXEC msdb.dbo.sp_help_alert\nGO\n\
+             EXEC msdb.dbo.sp_help_operator\nGO\nEXEC msdb.dbo.sysmail_help_queue_sp\nGO\n\
+             DBCC SQLPERF(LOGSPACE)\nGO\nDBCC CHECKCONSTRAINTS (N'{t}')\nGO\n\
+             CREATE TABLE #t (id int IDENTITY(5, 1) PRIMARY KEY, a int);\n\
+             INSERT INTO #t (a) VALUES (1);\n\
+             DBCC CHECKIDENT (N'#t', NORESEED);\n\
+             CREATE STATISTICS s ON #t (a);\n\
+             UPDATE STATISTICS #t;\n\
+             ALTER INDEX ALL ON #t REBUILD;\n\
+             MERGE INTO #t AS d USING (VALUES (5, 7), (0, 8)) AS s (id, a) ON d.id = s.id\n\
+             WHEN MATCHED THEN UPDATE SET a = s.a\n\
+             WHEN NOT MATCHED THEN INSERT (a) VALUES (s.a);\n\
+             SELECT COUNT(*) AS merged, SUM(a) AS total FROM #t\nGO\n\
+             SELECT @@TRANCOUNT AS tc\n"
+        );
+        fs::write(&file, reads).unwrap();
+        let r = live(
+            &p,
+            &db,
+            &[
+                "--max-rows",
+                "1",
+                "--max-results",
+                "100",
+                "-i",
+                file.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+        for wanted in [
+            "merged:int\ttotal:int\n2\t15\n",
+            "tc:int\n1\n",
+            "Checking identity information: current identity value '5'",
+        ] {
+            assert!(r.stdout.contains(wanted), "no {wanted:?} in:\n{}", r.stdout);
+        }
+        // Among the most results a read gives; with --max-results' default it is cut, exit 0.
+        let r = live(&p, &db, &["--max-rows", "1", "-Q", "DBCC MEMORYSTATUS"]);
+        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+        // With Database Mail XPs off (both test servers) it is error 15281, which leaves the
+        // wrapper open; with them on, it reads.
+        let status = "EXEC msdb.dbo.sysmail_help_status_sp\nGO\nSELECT @@TRANCOUNT AS tc";
+        let r = live(&p, &db, &["--continue-on-error", "-Q", status]);
+        let off = r.code == 1
+            && r.stdout.matches("-- error ").count() == 1
+            && r.stdout.contains("-- error 15281 ");
+        assert!(r.code == 0 || off, "{}{}", r.stdout, r.stderr);
+        assert!(r.stdout.contains("tc:int\n1\n"), "{}", r.stdout);
+
+        let restore = "RESTORE HEADERONLY FROM DISK = N'C:\\sqlh_no_such_dir\\none.bak'\nGO\n\
+                       RESTORE FILELISTONLY FROM DISK = N'C:/sqlh_no_such_dir/none.bak' \
+                       WITH FILE = 1\nGO\n\
+                       RESTORE LABELONLY FROM DISK = N'C:\\sqlh_no_such_dir\\none.bak', \
+                       DISK = N'C:\\sqlh_no_such_dir\\two.bak'\nGO\n\
+                       SELECT @@TRANCOUNT AS tc\n";
+        fs::write(&file, restore).unwrap();
+        let r = live(
+            &p,
+            &db,
+            &["--continue-on-error", "-i", file.to_str().unwrap()],
+        );
+        assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+        assert_eq!(
+            r.stdout.matches("-- error 3201 ").count(),
+            3,
+            "{}",
+            r.stdout
+        );
+        assert!(r.stdout.contains("tc:int\n1\n"), "{}", r.stdout);
+    }
+
+    // command-categories.md §10 item 4: sp_server_diagnostics and DBCC SQLPERF without the
+    // permission they need are error 297, which ends the batch and rolls the wrapper back, so
+    // the run stops before its next batch, --continue-on-error or not (DESIGN.md §7, layer 2).
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn a_read_refused_with_error_297_loses_the_wrapper_and_stops_the_run() {
+        let (p, db) = target();
+        let reader = Reader::create(&p, &db);
+        for read in [
+            "EXEC sp_server_diagnostics",
+            "DBCC SQLPERF(LOGSPACE) WITH NO_INFOMSGS",
+        ] {
+            let sql = format!("{read}\nGO\nSELECT 2 AS later");
+            let r = reader.run(&["--continue-on-error", "-Q", &sql]);
+            assert_eq!(r.code, 1, "{read}: {}{}", r.stdout, r.stderr);
+            assert!(r.stdout.contains("-- error 297 "), "{read}: {}", r.stdout);
+            assert!(
+                r.stdout.contains(
+                    "read-only guard: an error rolled back the wrapper transaction; stopping so \
+                     nothing runs outside it"
+                ),
+                "{read}: {}",
+                r.stdout
+            );
+            assert!(!r.stdout.contains("later:int"), "{read}: {}", r.stdout);
+        }
+    }
+
+    // Decision 26(e): in the CLI, EXECUTE AS USER reads as that user until REVERT.
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn execute_as_a_user_reads_as_that_user_in_the_cli() {
+        let (p, db) = target();
+        let reader = Reader::create(&p, &db);
+        let login = &reader.login;
+        let sql = format!(
+            "EXECUTE AS USER = N'{login}';\n\
+             SELECT CAST(USER_NAME() AS varchar(128)) AS u,\n\
+             HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE') AS can_create;\n\
+             REVERT;\n\
+             SELECT CAST(USER_NAME() AS varchar(128)) AS back"
+        );
+        let r = live(&p, &db, &["-Q", &sql]);
+        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+        let wanted = format!("u:varchar(128)\tcan_create:int\n{login}\t0\n");
+        assert!(r.stdout.contains(&wanted), "{}", r.stdout);
+        assert!(
+            r.stdout.contains("back:varchar(128)\ndbo\n"),
+            "{}",
+            r.stdout
+        );
+    }
+
     // docs/mcp-mode.md §5, through sqlh mcp and the test server: calls on one profile share a
     // connection (--pool 1, so they queue and run in order), and nothing one call sets reaches
     // the next. The isolation level is the case the reset doesn't cover (the self-review's
@@ -16305,6 +16453,77 @@ mod live {
             assert_ne!(
                 after["connection"], before["connection"],
                 "a new connection: {after:?} after {before:?}"
+            );
+        }
+
+        // Decision 26(d) as amended by 106: `KILL n WITH STATUSONLY`, alone, runs without the
+        // wrapper, in the CLI and in a call, and ends nothing; with other SQL it is refused.
+        // EXECUTE AS, which the CLI allows, is refused in a call (decision 26(e)).
+        #[test]
+        #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+        fn kill_with_statusonly_runs_alone_and_execute_as_stays_in_the_cli() {
+            let (p, db) = target();
+            let mut mcp = Mcp::on(&p);
+            let who = "SELECT @@SPID AS spid, @@TRANCOUNT AS tc";
+            let first = ok_document(&mcp.call(1, "query", json!({"sql": who, "format": "json"})));
+            let before = result_sets(&first)[0][0].clone();
+            let spid = before["spid"].as_i64().expect("a session id");
+            assert_eq!(before["tc"], 1, "{before:?}");
+
+            // The CLI, on the server's idle session: a report, not error 6115.
+            let r = live(&p, &db, &["-Q", &format!("KILL {spid} WITH STATUSONLY")]);
+            assert_eq!(r.code, 1, "{}{}", r.stdout, r.stderr);
+            let report = format!(
+                "-- error 6120 (severity 16, state 1, line 1): Status report cannot be obtained. \
+                 Rollback operation for Process ID {spid} is not in progress.\n"
+            );
+            assert!(r.stdout.contains(&report), "{}", r.stdout);
+            let r = live(
+                &p,
+                &db,
+                &["-Q", &format!("KILL {spid} WITH STATUSONLY; SELECT 1")],
+            );
+            assert_eq!(r.code, 5, "{}{}", r.stdout, r.stderr);
+            assert!(
+                r.stdout
+                    .contains("-- blocked: line 1: KILL ... WITH STATUSONLY runs only on its own"),
+                "{}",
+                r.stdout
+            );
+
+            // A call, on a session that doesn't exist: the server's answer, not 6115.
+            let (error, text) =
+                tool_text(&mcp.call(2, "query", json!({"sql": "KILL 32000 WITH STATUSONLY"})));
+            assert!(error, "{text}");
+            assert!(
+                text.contains(
+                    "-- error 6106 (severity 16, state 2, line 1): Process ID 32000 is \
+                     not an active process ID.\n"
+                ),
+                "{text}"
+            );
+            // The session still serves calls, with its wrapper back.
+            let again = ok_document(&mcp.call(3, "query", json!({"sql": who, "format": "json"})));
+            assert_eq!(again["connect_ms"], 0, "the same connection: {again}");
+            assert_eq!(
+                result_sets(&again)[0][0],
+                before,
+                "the same session, wrapped"
+            );
+
+            let (error, text) = tool_text(&mcp.call(
+                4,
+                "query",
+                json!({"sql": "EXECUTE AS USER = N'dbo'; SELECT 1 AS one; REVERT;"}),
+            ));
+            assert!(error, "{text}");
+            assert!(
+                text.contains(
+                    "-- blocked: line 1: EXECUTE AS leaves session state sqlh mcp's reset isn't \
+                     known to clear; nothing was run. Run it with the sqlh CLI, whose session \
+                     ends with the run"
+                ),
+                "{text}"
             );
         }
     }
