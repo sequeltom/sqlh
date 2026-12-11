@@ -1,7 +1,8 @@
 //! The tools (docs/mcp-mode.md §4): their definitions, the checks on a call's arguments, and a
 //! call run through the engine into an output held in memory. Every tool is a read (owner
-//! decision 16): the user's SQL goes through the guard and the rolled-back wrapper, and the
-//! schema commands are sqlh's own SQL, read-only too.
+//! decision 16): the user's SQL goes through the guard and the rolled-back wrapper (but for
+//! `KILL n WITH STATUSONLY` alone, which a transaction breaks: decision 26(d)), and the schema
+//! commands are sqlh's own SQL, read-only too.
 
 use std::time::Instant;
 

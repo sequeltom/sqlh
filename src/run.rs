@@ -278,6 +278,9 @@ pub(crate) struct RunPolicy {
     pub(crate) continue_on_error: bool,
     /// `sqlh mcp`: the session goes on to the next call (`guard::Policy::reused_session`).
     pub(crate) reused_session: bool,
+    /// The user's SQL is one read that a transaction breaks (`guard::runs_alone`), which runs
+    /// without the wrapper and is all the run does (`prepare` sets it).
+    pub(crate) alone: bool,
 }
 
 impl RunPolicy {
@@ -289,6 +292,7 @@ impl RunPolicy {
             check: request.check,
             continue_on_error: request.continue_on_error,
             reused_session: settings.writes_off == Some(guard::WritesOff::Mcp),
+            alone: false,
         }
     }
 
@@ -301,17 +305,23 @@ impl RunPolicy {
         }
     }
 
-    /// Layer 2 of the read-only guard: everything runs in a transaction that is rolled back.
-    /// `--check` always gets it too, as a second line of defense behind NOEXEC.
-    fn wrap(self) -> bool {
+    /// Whether the run may only read: `--check --allow-write`, and sqlh's own SQL under a profile
+    /// that allows writes, are read-only runs, since under the wrapper nothing they do is kept.
+    fn read_only(self) -> bool {
         !self.allow_write || self.check
     }
 
+    /// Layer 2 of the read-only guard: everything runs in a transaction that is rolled back.
+    /// `--check` always gets it too, as a second line of defense behind NOEXEC. A read that a
+    /// transaction breaks, alone, goes without it (decision 26(d)).
+    fn wrap(self) -> bool {
+        self.read_only() && !self.alone
+    }
+
     /// The login's name for a CLI run (decision 30(c)), by what it may do rather than by the
-    /// flag: under the wrapper nothing it does is kept, so `--check --allow-write`, and sqlh's
-    /// own SQL under a profile that allows writes, are read-only runs.
+    /// flag.
     fn application_name(self) -> &'static str {
-        if self.wrap() {
+        if self.read_only() {
             db::APP_READ_ONLY
         } else {
             db::APP_WRITES
@@ -728,7 +738,14 @@ pub(crate) fn prepare(
     let user = origin == QueryOrigin::User;
     let vars = request.vars.as_deref().filter(|_| user);
     let batches = script::prepare(&sources, &request.terminator, vars).map_err(Failure::usage)?;
-    let blocked = if user {
+    // Whole and once (`GO` with no count), and never under `--check`, whose NOEXEC would leave
+    // `KILL` to the server's reading: the guard refuses it there as `KILL`.
+    let alone = user
+        && !policy.allow_write
+        && !policy.check
+        && matches!(batches.as_slice(), [batch] if batch.repeat == 1 && guard::runs_alone(&batch.sql));
+    let policy = RunPolicy { alone, ..policy };
+    let blocked = if user && !alone {
         batches.iter().find_map(|batch| {
             guard::check(&batch.sql, policy.guard())
                 .err()
@@ -1922,6 +1939,7 @@ mod tests {
             check,
             continue_on_error: false,
             reused_session: false,
+            alone: false,
         };
         for (allow_write, check, wrap) in [
             (false, false, true),
@@ -1946,6 +1964,7 @@ mod tests {
                 check: true,
                 continue_on_error: true,
                 reused_session: false,
+                alone: false,
             }
         );
         // sqlh's own SQL never runs with writes allowed: the wrapper stays (the Phase 3
@@ -1969,9 +1988,76 @@ mod tests {
                 check,
                 continue_on_error: false,
                 reused_session: false,
+                alone: false,
             };
             assert_eq!(policy.application_name(), name, "{policy:?}");
+            // A read run alone is still a read-only run's login.
+            let alone = RunPolicy {
+                alone: true,
+                ..policy
+            };
+            assert_eq!(alone.application_name(), name, "{alone:?}");
         }
+    }
+
+    // Decision 26(d), as amended by decision 106: `KILL n WITH STATUSONLY`, the whole input of
+    // a read-only run, goes past the guard and runs without the wrapper; anything more with it,
+    // a run that isn't read-only, or `--check`, is a run as any other.
+    #[test]
+    fn a_read_that_a_transaction_breaks_runs_alone_without_the_wrapper() {
+        let mcp = Settings {
+            writes_off: Some(guard::WritesOff::Mcp),
+            ..settings(false)
+        };
+        for settings in [settings(false), mcp] {
+            for sql in [
+                "KILL 53 WITH STATUSONLY",
+                "kill 53 with statusonly;",
+                "-- progress\nKILL /* the blocker */ 53\nWITH STATUSONLY",
+                "KILL 53 WITH STATUSONLY\nGO",
+                "\nGO\nKILL 53 WITH STATUSONLY\nGO\n",
+            ] {
+                let prepared = prepare(query(sql), &settings, QueryOrigin::User).unwrap();
+                assert!(prepared.blocked.is_none(), "{sql}");
+                assert!(prepared.policy.alone && !prepared.policy.wrap(), "{sql}");
+                assert_eq!(prepared.application_name(), db::APP_READ_ONLY, "{sql}");
+            }
+            for sql in [
+                "KILL 53",
+                "KILL 53 WITH STATUSONLY; SELECT 1",
+                "KILL 53 WITH STATUSONLY;;",
+                "SELECT 1; KILL 53 WITH STATUSONLY",
+                "KILL 53 WITH STATUSONLY\nGO\nSELECT 1",
+                "KILL 53 WITH STATUSONLY\nGO 2",
+                "KILL @spid WITH STATUSONLY",
+                "KILL '8fc3b4a2-0000-0000-0000-000000000000' WITH STATUSONLY",
+                "KILL 53.0 WITH STATUSONLY",
+                "KILL 0x35 WITH STATUSONLY",
+                "KILL -53 WITH STATUSONLY",
+                "KILL 53 WITH STATUSONLY, STATUSONLY",
+                "KILL STATS JOB 12",
+                "KILL\u{200C} 53 WITH STATUSONLY",
+            ] {
+                let prepared = prepare(query(sql), &settings, QueryOrigin::User).unwrap();
+                assert!(!prepared.policy.alone && prepared.policy.wrap(), "{sql}");
+                assert!(prepared.blocked.is_some(), "{sql}");
+            }
+            // `--check` keeps NOEXEC and the wrapper, so the guard refuses it as `KILL`.
+            let check = Request {
+                check: true,
+                ..query("KILL 53 WITH STATUSONLY")
+            };
+            let prepared = prepare(check, &settings, QueryOrigin::User).unwrap();
+            assert!(!prepared.policy.alone && prepared.blocked.is_some());
+        }
+        // With writes allowed there is no guard and no wrapper anyway.
+        let writes = prepare(
+            query("KILL 53 WITH STATUSONLY"),
+            &settings(true),
+            QueryOrigin::User,
+        )
+        .unwrap();
+        assert!(!writes.policy.alone && !writes.policy.wrap());
     }
 
     // Decision 30(e): only `sqlh mcp`'s session goes on to another call. A `deny` profile's writes
