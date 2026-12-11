@@ -17,8 +17,9 @@
     commit GitHub tests, `github.sha`, not the branch's head (R82): what it lists is then how
     the tested tree differs from the base, neither the base's own later changes nor a change
     both sides made. If the base moved on before GitHub made the merge, the comparison is still
-    of the two trees: the base's later changes are listed, and run the check, only where they
-    differ in a file the list doesn't skip (R91). A file leaves the list the moment anything
+    of the two trees: git lists every file in which they differ, and the check is skipped only
+    when that list is not empty and each file in it is an edit (M) to a file on the list below
+    (R91, R96). A file leaves the list the moment anything
     reads it; scripts/ci-changes.tests.ps1, run by scripts/check.ps1, fails if a listed file is
     read in the usual ways. docs/schema-commands.md is not on it: two tests compare its SQL
     with the code.

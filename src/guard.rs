@@ -1278,8 +1278,13 @@ fn object_named(at: &mut Lexer<'_>) -> bool {
                 named = true;
             }
             // An empty or blank quoted name names nothing, and `""` is a string under
-            // QUOTED_IDENTIFIER OFF.
-            Kind::Quoted if t.name.trim().is_empty() => return false,
+            // QUOTED_IDENTIFIER OFF, where a backslash at a line's end joins its lines (R92).
+            Kind::Quoted
+                if t.name.trim().is_empty()
+                    || string_value(&t).is_some_and(|(value, _)| value.trim().is_empty()) =>
+            {
+                return false;
+            }
             Kind::Quoted | Kind::Temp => named = true,
             _ => return false,
         }
@@ -1294,7 +1299,7 @@ fn object_named(at: &mut Lexer<'_>) -> bool {
 /// the path starts with is read past spaces and control characters of any kind, which can only
 /// refuse more.
 fn is_local_path(path: &str) -> bool {
-    let path = path.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    let path = path_start(path);
     let separator = |c: char| c == '\\' || c == '/';
     let mut start = path.chars();
     let first = start.next();
@@ -1305,6 +1310,22 @@ fn is_local_path(path: &str) -> bool {
         && start.next() == Some('?')
         && start.next().is_some_and(separator);
     !shared && !nt_namespace && !path.contains("://")
+}
+
+/// A path as Windows reads its start: past spaces and control characters of any kind.
+fn path_start(path: &str) -> &str {
+    path.trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
+}
+
+/// Whether a path is in a Windows namespace, `\\?\`, `\\.\` or `\??\` (either separator), which
+/// `is_local_path` refuses: such a path can lead to a share or a device as well as a local file,
+/// so its refusal can't say which (R93).
+fn in_namespace(path: &str) -> bool {
+    let separator = |c: char| c == '\\' || c == '/';
+    let start: Vec<char> = path_start(path).chars().take(4).collect();
+    matches!(start.as_slice(), [a, b, c, d]
+        if separator(*a) && separator(*d)
+            && ((separator(*b) && matches!(c, '?' | '.')) || (*b == '?' && *c == '?')))
 }
 
 /// The Windows device a backup's path names, if its last part is one (R85): `CON`, `PRN`,
@@ -2815,6 +2836,12 @@ impl<'a> Guard<'a> {
                      where characters beyond ASCII can become \\ or /"
                         .into(),
                     "Write the path as N'<path>'",
+                ));
+            }
+            if in_namespace(&value) {
+                return Err(refuse(
+                    r"names a path in a Windows namespace (\\?\, \\.\ or \??\), which can lead to a share or a device as well as a file".into(),
+                    r"Name the file by its drive path, as D:\Backup\<file>.bak",
                 ));
             }
             if !is_local_path(&value) {
@@ -6420,6 +6447,17 @@ mod tests {
                 CHECKCONSTRAINTS,
                 "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
             ),
+            // R92: a backslash at a line's end joins the string's lines, leaving it blank.
+            (
+                "DBCC CHECKCONSTRAINTS (\" \\\r\n\")",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKIDENT (\"\\\n\", NORESEED)",
+                CHECKIDENT,
+                "DBCC CHECKIDENT (N'<table>', NORESEED)",
+            ),
             ("DBCC SQLPERF LOGSPACE", SQLPERF, "DBCC SQLPERF(LOGSPACE)"),
             ("DBCC SQLPERF(@x)", SQLPERF, "DBCC SQLPERF(LOGSPACE)"),
             (
@@ -6577,16 +6615,6 @@ mod tests {
                 1,
             ),
             (
-                r"RESTORE HEADERONLY FROM DISK = N'C:\a.bak', DISK = N'\\?\UNC\h\s.bak'",
-                "HEADERONLY",
-                2,
-            ),
-            (
-                r"RESTORE HEADERONLY FROM DISK = N'\??\UNC\h\s.bak'",
-                "HEADERONLY",
-                1,
-            ),
-            (
                 "RESTORE HEADERONLY FROM DISK = \
                  'https://acct.blob.core.windows.net/c/s.bak?sv=1&sig=SECRET_MARKER'",
                 "HEADERONLY",
@@ -6615,6 +6643,31 @@ mod tests {
                 "{sql}"
             );
             assert!(!b.reason.contains("SECRET_MARKER"));
+        }
+        // R93: a namespace path can be local, so its refusal doesn't call it another host's.
+        for (sql, disk) in [
+            (r"RESTORE HEADERONLY FROM DISK = N'\\?\C:\Backup\s.bak'", 1),
+            (
+                r"RESTORE HEADERONLY FROM DISK = N'C:\a.bak', DISK = N'\\?\UNC\h\s.bak'",
+                2,
+            ),
+            (r"RESTORE HEADERONLY FROM DISK = N'\??\UNC\h\s.bak'", 1),
+            (r"RESTORE HEADERONLY FROM DISK = N'\\.\NUL'", 1),
+            (r"RESTORE HEADERONLY FROM DISK = N' //?/C:/s.bak'", 1),
+            (r"RESTORE HEADERONLY FROM DISK = N'/??/C:\s.bak'", 1),
+        ] {
+            let b = blocked_in_both(sql);
+            let reason = format!(
+                r"RESTORE HEADERONLY's DISK {disk} names a path in a Windows namespace (\\?\, \\.\ or \??\), which can lead to a share or a device as well as a file"
+            );
+            assert_eq!(
+                (b.reason.as_str(), b.advice.as_str()),
+                (
+                    reason.as_str(),
+                    r"Name the file by its drive path, as D:\Backup\<file>.bak, or rerun with --allow-write to run it as written"
+                ),
+                "{sql}"
+            );
         }
         // R85: a Windows device is no backup file, whatever its extension or case.
         for (sql, device) in [
@@ -6779,6 +6832,21 @@ mod tests {
             ("C:\\a://b", false),
         ] {
             assert_eq!(is_local_path(path), local, "{path:?}");
+        }
+        for (path, namespace) in [
+            (r"\\?\C:\s.bak", true),
+            (r"\\.\pipe\x", true),
+            (r"\??\UNC\host\s", true),
+            (r"/??/C:\s", true),
+            (r"/\?/C:\s", true),
+            (" \t\\\\?\\C:", true),
+            (r"\\host\share", false),
+            (r"\\?", false),
+            (r"\?\C:\s", false),
+            (r"C:\?\s", false),
+            ("", false),
+        ] {
+            assert_eq!(in_namespace(path), namespace, "{path:?}");
         }
     }
 

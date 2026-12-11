@@ -490,7 +490,8 @@ mod tests {
     use std::rc::Rc;
 
     /// Settings for a profile on the fake server, as the CLI's defaults resolve them:
-    /// read-only, so every call runs in the wrapper transaction.
+    /// read-only, so every call runs in the wrapper transaction but a lone
+    /// `KILL n WITH STATUSONLY`.
     fn settings(fake: &Fake) -> Settings {
         Settings {
             connect: fake_server::options(fake.server.clone()),
