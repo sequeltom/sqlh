@@ -2474,8 +2474,14 @@ impl<'a> Guard<'a> {
                 self.require_scratch(line, &lex.after(1), "MERGE INTO")?;
             }
             // Without `INTO`, `merge #t` can be a table named merge and its alias, so the temp
-            // table is taken only after `INTO`, where decision 61's check knows it.
-            "MERGE" if matches!(lex.kind(0), Some(Kind::Temp | Kind::Var)) => {
+            // table is taken only after `INTO`, where decision 61's check knows it. A global
+            // temp table, or a name a dot continues, is no scratch table even after `INTO`, so
+            // it keeps the blocked word's refusal.
+            "MERGE"
+                if lex.ahead(0).is_some_and(|t| {
+                    matches!(t.kind, Kind::Temp | Kind::Var) && !t.text.starts_with("##")
+                }) && lex.kind(1) != Some(Kind::Punct('.')) =>
+            {
                 return Err(Blocked::write_or(
                     line,
                     format!(
@@ -2497,10 +2503,10 @@ impl<'a> Guard<'a> {
             {
                 return Err(Blocked::write_or(
                     line,
-                    "KILL ... WITH STATUSONLY runs only on its own: a transaction refuses it \
-                     (error 6115), and other SQL with it needs the read-only one"
+                    "KILL ... WITH STATUSONLY runs only by itself, once: a transaction refuses \
+                     it (error 6115), and other SQL, a repeat or a compile-only check needs one"
                         .into(),
-                    "Run it alone, with no other statement or batch".into(),
+                    "Run it alone and once, with no other statement or batch".into(),
                     self.as_written(),
                 ));
             }
@@ -2750,7 +2756,27 @@ impl<'a> Guard<'a> {
             let Some(path) = at.ahead(2).filter(|t| t.kind == Kind::Str) else {
                 return Err(form());
             };
-            if !string_value(&path).is_some_and(|(path, _)| is_local_path(&path)) {
+            let value = string_value(&path);
+            // Without the `N` the path goes to the database's code page by best fit first, where
+            // `'＼＼host＼s'` arrives as `\\host\s` and `'：／／'` as `://` (both servers, found by
+            // slice 3's internal review): what it names depends on the code page, so only ASCII
+            // is read as written.
+            if value
+                .as_ref()
+                .is_some_and(|(path, national)| !national && !path.is_ascii())
+            {
+                return Err(Blocked::write_or(
+                    line,
+                    format!(
+                        "RESTORE {read} from {}: a path without N is converted to the database's \
+                         code page first, where characters beyond ASCII can become \\ or /",
+                        shown(path.text)
+                    ),
+                    "Write the path as N'<path>'".into(),
+                    self.as_written(),
+                ));
+            }
+            if !value.is_some_and(|(path, _)| is_local_path(&path)) {
                 return Err(Blocked::write_or(
                     line,
                     format!(
@@ -6527,6 +6553,42 @@ mod tests {
                 "{sql}"
             );
         }
+        // Slice 3's internal review: without the `N`, best fit turns `＼` into `\` and `：／` into
+        // `:/` on both servers, so a path beyond ASCII is taken only with it.
+        allowed_in_both("RESTORE HEADERONLY FROM DISK = N'D:\\Bäckup\\＼＼s.bak'");
+        for (sql, path) in [
+            (
+                "RESTORE HEADERONLY FROM DISK = '＼＼host＼share＼s.bak'",
+                "'＼＼host＼share＼s.bak'",
+            ),
+            (
+                "RESTORE HEADERONLY FROM DISK = 'http：／／host/s.bak'",
+                "'http：／／host/s.bak'",
+            ),
+            (
+                "RESTORE HEADERONLY FROM DISK = '¥¥host¥s.bak'",
+                "'¥¥host¥s.bak'",
+            ),
+            (
+                "RESTORE HEADERONLY FROM DISK = N'C:\\a.bak', DISK = 'D:\\Bäckup\\s.bak'",
+                "'D:\\Bäckup\\s.bak'",
+            ),
+        ] {
+            let b = blocked_in_both(sql);
+            let reason = format!(
+                "RESTORE HEADERONLY from {path}: a path without N is converted to the database's \
+                 code page first, where characters beyond ASCII can become \\ or /"
+            );
+            assert_eq!(
+                (b.reason.as_str(), b.advice.as_str()),
+                (
+                    reason.as_str(),
+                    "Write the path as N'<path>', or rerun with --allow-write to run it as \
+                     written"
+                ),
+                "{sql}"
+            );
+        }
         for (sql, reason, advice) in [
             (
                 r"RESTORE HEADERONLY FROM URL = N'https://a/c/s.bak'",
@@ -6710,9 +6772,34 @@ mod tests {
                 "SELECT CASE WHEN 1 = 1 THEN 1 END\nUPDATE dbo.T SET c = 1",
                 "UPDATE dbo.T would write",
             ),
+            // No scratch table even after INTO, so the word's own refusal.
+            (
+                "MERGE ##t USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
+                "MERGE is not allowed in read-only mode (if it is a column name, write it as [MERGE])",
+            ),
+            (
+                "MERGE #t.x USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
+                "MERGE is not allowed in read-only mode (if it is a column name, write it as [MERGE])",
+            ),
+            // MERGE isn't in UNRESERVED_STARTS, so as an argument it ends the argument check's
+            // scan, and the main loop refuses it.
+            (
+                "EXEC sp_autostats N'T', MERGE",
+                "MERGE is not allowed in read-only mode (if it is a column name, write it as [MERGE])",
+            ),
+            // DISABLE stays a blocked word on a temp table too.
+            (
+                "ALTER INDEX ix ON #t DISABLE",
+                "DISABLE is not allowed in read-only mode (if it is a column name, write it as \
+                 [DISABLE])",
+            ),
         ] {
             assert_eq!(blocked_in_both(sql).reason, reason, "{sql}");
         }
+        // A write right after THEN is read as a MERGE action, which the servers take only in a
+        // MERGE: anywhere else it is their syntax error (a reserved word in an expression), so
+        // nothing of its batch runs.
+        allowed_in_both("SELECT CASE WHEN 1 = 1 THEN DELETE FROM dbo.T END");
         // The alias rule still sees an alias named like a temp table (decision 61).
         assert!(
             blocked("MERGE INTO #t USING dbo.s AS #u ON 1 = 0 WHEN MATCHED THEN DELETE; DELETE #u")
@@ -6755,6 +6842,11 @@ mod tests {
                 "DECLARE @c varbinary(8000); EXECUTE AS LOGIN = N'l' WITH COOKIE INTO @c",
                 "EXECUTE AS LOGIN ... WITH keeps the impersonation past a plain REVERT",
             ),
+            // A common table expression's WITH needs the `;` the advice asks for.
+            (
+                "EXECUTE AS USER = N'u'\nWITH c AS (SELECT 1 AS a) SELECT a FROM c",
+                "EXECUTE AS USER ... WITH keeps the impersonation past a plain REVERT",
+            ),
         ] {
             assert_eq!(blocked_in_both(sql).reason, reason, "{sql}");
         }
@@ -6764,9 +6856,9 @@ mod tests {
     // sent to run alone; any other KILL keeps the blocked word's refusal.
     #[test]
     fn kill_with_statusonly_among_other_sql_is_sent_to_run_alone() {
-        const ALONE: &str = "KILL ... WITH STATUSONLY runs only on its own: a transaction \
-                             refuses it (error 6115), and other SQL with it needs the read-only \
-                             one";
+        const ALONE: &str = "KILL ... WITH STATUSONLY runs only by itself, once: a \
+                             transaction refuses it (error 6115), and other SQL, a repeat or a \
+                             compile-only check needs one";
         for sql in [
             "KILL 53 WITH STATUSONLY; SELECT 1",
             "SELECT 1; kill 53 with statusonly",
@@ -6775,11 +6867,19 @@ mod tests {
             assert_eq!(blocked_in_both(sql).reason, ALONE, "{sql}");
             assert_eq!(
                 blocked(sql).advice,
-                "Run it alone, with no other statement or batch, or rerun with --allow-write to \
-                 run it as written",
+                "Run it alone and once, with no other statement or batch, or rerun with \
+                 --allow-write to run it as written",
                 "{sql}"
             );
         }
+        // Alone, but under --check (the run never takes it as alone then): the same reason,
+        // with the advice --check gives.
+        let under_check = Policy {
+            compile_only: true,
+            ..READ_ONLY
+        };
+        let checked = check("KILL 53 WITH STATUSONLY", under_check).expect_err("--check");
+        assert_eq!(checked.reason, ALONE);
         for sql in [
             "KILL 53",
             "KILL @spid WITH STATUSONLY",

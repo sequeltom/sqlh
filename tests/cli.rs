@@ -16485,8 +16485,9 @@ mod live {
             );
             assert_eq!(r.code, 5, "{}{}", r.stdout, r.stderr);
             assert!(
-                r.stdout
-                    .contains("-- blocked: line 1: KILL ... WITH STATUSONLY runs only on its own"),
+                r.stdout.contains(
+                    "-- blocked: line 1: KILL ... WITH STATUSONLY runs only by itself, once"
+                ),
                 "{}",
                 r.stdout
             );
