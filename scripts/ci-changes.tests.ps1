@@ -72,17 +72,52 @@ Expect 'a base that is not a commit id' (Decide 'main; rm -rf /' $b @(M 'docs/PL
 Expect 'git not asked for it' "$script:gitArgs" ''
 Expect 'an uppercase commit id' (Decide $a ('B' * 40) @(M 'docs/PLAN.md')) $true
 
+# Runs $Body in a new folder at $Path and removes it after: only a folder this call made, so a
+# stale one of the same name stays (R81), and the location goes back only if it was entered.
+function Invoke-InNewFolder([string]$Path, [scriptblock]$Body) {
+    New-Item -ItemType Directory $Path | Out-Null
+    try {
+        Push-Location $Path
+        try { & $Body } finally { Pop-Location }
+    }
+    finally {
+        Remove-Item -Recurse -Force $Path -ErrorAction SilentlyContinue
+    }
+}
+
+# A folder already there: the call fails, and the folder, its file and the location are kept.
+$stale = Join-Path ([IO.Path]::GetTempPath()) "sqlh-ci-changes-stale-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory $stale | Out-Null
+try {
+    Set-Content (Join-Path $stale 'keep.txt') 'keep'
+    $here = (Get-Location).Path
+    $ran = $false
+    $failed = $false
+    try { Invoke-InNewFolder $stale { $script:ran = $true } } catch { $failed = $true }
+    Expect 'a folder already there: the call fails' $failed $true
+    Expect 'a folder already there: the body never runs' $ran $false
+    Expect 'a folder already there: it is kept' (Test-Path (Join-Path $stale 'keep.txt')) $true
+    Expect 'a folder already there: the location is kept' (Get-Location).Path $here
+}
+finally {
+    Remove-Item -Recurse -Force $stale -ErrorAction SilentlyContinue
+}
+
 # Real git, in a repository of its own: two tips that diverged from one base, one with a code
 # change and one with an edit to the plan. A push from the code tip to the docs tip (not a
 # fast-forward) loses the code: from the merge base it would list only the plan and skip
-# (R78). Also what git's own statuses do to the decision (R79).
-$repo = Join-Path ([IO.Path]::GetTempPath()) "sqlh-ci-changes-$PID"
-try {
-    New-Item -ItemType Directory $repo | Out-Null
-    Push-Location $repo
+# (R78). Also what git's own statuses do to the decision (R79), and a pull request as CI
+# compares it, its base with the merge commit GitHub tests (R82).
+$repo = Join-Path ([IO.Path]::GetTempPath()) "sqlh-ci-changes-$PID-$([guid]::NewGuid().ToString('N'))"
+Invoke-InNewFolder $repo {
     function Commit([string]$message) {
         git add -A
         git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m $message
+        (git rev-parse HEAD).Trim()
+    }
+    function Merge([string]$into, [string]$from) {
+        git checkout -q $into
+        git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false merge -q --no-ff --no-edit $from | Out-Null
         (git rev-parse HEAD).Trim()
     }
     git init -q
@@ -101,10 +136,28 @@ try {
     Expect 'git: an edit to the plan' (Get-NeedsCheck $base $docsTip 6>$null) $false
     Expect 'git: a push that rewinds code away' (Get-NeedsCheck $codeTip $docsTip 6>$null) $true
     Expect 'git: a new note' (Get-NeedsCheck $docsTip $noteTip 6>$null) $true
-}
-finally {
-    Pop-Location
-    Remove-Item -Recurse -Force $repo -ErrorAction SilentlyContinue
+
+    # A pull request of the plan's edit, opened before `main` (the code tip) moved on: its
+    # head lacks main's code, so head against base lists the code and runs; the merge GitHub
+    # tests differs from main only in the plan, and skips.
+    $merged = Merge $codeTip $docsTip
+    Expect 'git: a pull request behind its base, against its head' (Get-NeedsCheck $codeTip $docsTip 6>$null) $true
+    Expect 'git: a pull request behind its base, against its merge' (Get-NeedsCheck $codeTip $merged 6>$null) $false
+    # The same code change on both sides and the plan on the pull request's: from the merge
+    # base the code is listed; the merge differs from main only in the plan.
+    git checkout -q $base
+    Set-Content src/a.rs 'fn a() { 1; }'
+    Commit 'the same code' | Out-Null
+    Set-Content docs/PLAN.md 'plan, edited again'
+    $sameTip = Commit 'the plan'
+    $sameMerged = Merge $codeTip $sameTip
+    Expect 'git: the same code on both sides, against the merge' (Get-NeedsCheck $codeTip $sameMerged 6>$null) $false
+    # A pull request with code of its own still runs against its merge.
+    git checkout -q $docsTip
+    Set-Content src/b.rs 'fn b() {}'
+    $codePr = Commit 'code in the pull request'
+    $codeMerged = Merge $codeTip $codePr
+    Expect 'git: a pull request with code, against its merge' (Get-NeedsCheck $codeTip $codeMerged 6>$null) $true
 }
 
 # The guard: nothing check.ps1 runs reads a listed file or folder, in the usual ways. A quoted

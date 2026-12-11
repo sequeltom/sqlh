@@ -13,8 +13,11 @@
     rename (both sides are listed, an addition and a deletion), a base or head that isn't a
     commit id (a new branch's push), and any failure of git. The two commits are compared as
     they are, not from their merge base (R78): a push that isn't a fast-forward then lists
-    what the old tip had and the new one lacks, and a pull request whose base has moved lists
-    more files, never fewer. A file leaves the list the moment anything
+    what the old tip had and the new one lacks. For a pull request the head is the merge
+    commit GitHub tests, `github.sha`, not the branch's head (R82): what it lists is then how
+    the tested tree differs from the base, neither the base's own later changes nor a change
+    both sides made. If the base moved on before GitHub made the merge, it lists those changes
+    too, and the check runs. A file leaves the list the moment anything
     reads it; scripts/ci-changes.tests.ps1, run by scripts/check.ps1, fails if a listed file is
     read in the usual ways. docs/schema-commands.md is not on it: two tests compare its SQL
     with the code.
@@ -26,7 +29,8 @@
     The commit to compare from: the pull request's base, or the push's `before`.
 
 .PARAMETER Head
-    The commit to compare to: the pull request's head, or the push's commit.
+    The commit to compare to: the merge GitHub made of the pull request, or the push's commit;
+    `github.sha` for both.
 #>
 [CmdletBinding()]
 param(
