@@ -31,7 +31,7 @@ EXECUTION
   --lock-timeout S      seconds a statement waits for a lock, then error 1222 (default 10; 0 = none)
   --read-uncommitted    read-only runs only: read without waiting for writers; rows may be dirty
   --allow-write   permit writes. Without it, writes other than to #temp/@table are refused before anything
-                  runs; every batch runs in a rolled-back transaction. Not security: use a read-only login.
+                  runs; batches run in a rolled-back transaction, a lone KILL n WITH STATUSONLY aside. Not security: use a read-only login.
   --check         compile only (SET NOEXEC ON): finds syntax errors and unknown columns, not missing tables
 
 OUTPUT

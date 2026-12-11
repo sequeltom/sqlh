@@ -16,8 +16,9 @@
     what the old tip had and the new one lacks. For a pull request the head is the merge
     commit GitHub tests, `github.sha`, not the branch's head (R82): what it lists is then how
     the tested tree differs from the base, neither the base's own later changes nor a change
-    both sides made. If the base moved on before GitHub made the merge, it lists those changes
-    too, and the check runs. A file leaves the list the moment anything
+    both sides made. If the base moved on before GitHub made the merge, the comparison is still
+    of the two trees: the base's later changes are listed, and run the check, only where they
+    differ in a file the list doesn't skip (R91). A file leaves the list the moment anything
     reads it; scripts/ci-changes.tests.ps1, run by scripts/check.ps1, fails if a listed file is
     read in the usual ways. docs/schema-commands.md is not on it: two tests compare its SQL
     with the code.

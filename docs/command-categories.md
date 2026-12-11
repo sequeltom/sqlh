@@ -356,7 +356,7 @@ Each argument check uses literals only, with today's argument scanner and its ca
 
 ### 6.2 Exact-shape reads that run alone outside the wrapper (D5)
 
-Some pure reads fail inside a user transaction, so the wrapper can only break them. When one is the whole input (one batch, one statement; comments and a trailing `;` allowed), sqlh runs it without the wrapper: the session setup without `BEGIN TRANSACTION` (`run::session_setup` already takes `wrap: bool` [src]). Nothing else runs in that run or call, so nothing else needs the backstop. The classifier still runs. Permissions are the boundary.
+Some pure reads fail inside a user transaction, so the wrapper can only break them. When one is the whole input (one batch, one statement; comments and a trailing `;` allowed), sqlh runs it without the wrapper: the session setup without `BEGIN TRANSACTION` (`run::session_setup` already takes `wrap: bool` [src]). Nothing else runs in that run or call, so nothing else needs the backstop. The classifier doesn't run on it: an exact-shape check (`guard::runs_alone`, built in slice 3 for `KILL <digits> WITH STATUSONLY` and an optional `;`) is what lets it through, and anything else in the input sends it back to the classifier, which refuses it. Permissions are the boundary.
 
 | Shape (exactly) | Why outside | Permission |
 |---|---|---|

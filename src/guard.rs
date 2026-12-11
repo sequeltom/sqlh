@@ -720,8 +720,8 @@ const ARG_CHECKS: &[ArgCheck] = &[
             value: Literal::Zero,
             optional: true,
         },
-        reason: "sp_server_diagnostics with a repeat interval other than 0 reports again and \
-                 again and never ends",
+        reason: "sp_server_diagnostics reports once only with a repeat interval of 0: from 5 s \
+                 up it reports again and again and never ends",
         instead: "Leave @repeat_interval out, or pass 0, for one report",
         offers_write: false,
     },
@@ -1218,7 +1218,9 @@ fn dbcc_otherwise(command: &str) -> &'static str {
             "without a table or constraint checks every constraint of every table in the database"
         }
         "CHECKIDENT" => "without NORESEED can reseed the table's identity",
-        _ => "with anything but LOGSPACE clears server statistics",
+        _ => {
+            "is taken only as LOGSPACE: with a statistics name and CLEAR it resets server statistics"
+        }
     }
 }
 
@@ -1275,6 +1277,9 @@ fn object_named(at: &mut Lexer<'_>) -> bool {
             Kind::Word if !is_reserved(t.name) && !in_list(&["NULL", "DEFAULT"], t.name) => {
                 named = true;
             }
+            // An empty or blank quoted name names nothing, and `""` is a string under
+            // QUOTED_IDENTIFIER OFF.
+            Kind::Quoted if t.name.trim().is_empty() => return false,
             Kind::Quoted | Kind::Temp => named = true,
             _ => return false,
         }
@@ -1300,6 +1305,35 @@ fn is_local_path(path: &str) -> bool {
         && start.next() == Some('?')
         && start.next().is_some_and(separator);
     !shared && !nt_namespace && !path.contains("://")
+}
+
+/// The Windows device a backup's path names, if its last part is one (R85): `CON`, `PRN`,
+/// `AUX`, `NUL`, `COM0`–`COM9` and `LPT0`–`LPT9` (with `¹`, `²`, `³` too), `CONIN$` and
+/// `CONOUT$`, in any case, whatever follows a `.` or `:` and with trailing spaces and dots, which
+/// Windows ignores. A device is no backup file, and reading one can wait without end.
+fn device_named(path: &str) -> Option<&str> {
+    let path = match path.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    let last = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let base = last
+        .split(['.', ':'])
+        .next()
+        .unwrap_or(last)
+        .trim_end_matches([' ', '.']);
+    let upper = base.to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        upper.strip_prefix(prefix).is_some_and(|n| {
+            matches!(n, "¹" | "²" | "³") || (n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+        })
+    };
+    let device = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT");
+    device.then_some(base)
 }
 
 /// Whether nothing at `at` continues the statement before it: the input's end, a `;`, or a word
@@ -2749,6 +2783,7 @@ impl<'a> Guard<'a> {
             return Err(form());
         }
         let mut at = after.after(2);
+        let mut disk = 0u32;
         loop {
             if !at.word_is(0, "DISK") || at.kind(1) != Some(Kind::Punct('=')) {
                 return Err(form());
@@ -2756,35 +2791,42 @@ impl<'a> Guard<'a> {
             let Some(path) = at.ahead(2).filter(|t| t.kind == Kind::Str) else {
                 return Err(form());
             };
-            let value = string_value(&path);
+            disk += 1;
+            // A refusal names the disk by its place, never the path: a URL can carry a signed
+            // token (R84).
+            let refuse = |why: String, advice: &str| {
+                Blocked::write_or(
+                    line,
+                    format!("RESTORE {read}'s DISK {disk} {why}"),
+                    advice.into(),
+                    self.as_written(),
+                )
+            };
+            let Some((value, national)) = string_value(&path) else {
+                return Err(form());
+            };
             // Without the `N` the path goes to the database's code page by best fit first, where
             // `'＼＼host＼s'` arrives as `\\host\s` and `'：／／'` as `://` (both servers, found by
             // slice 3's internal review): what it names depends on the code page, so only ASCII
             // is read as written.
-            if value
-                .as_ref()
-                .is_some_and(|(path, national)| !national && !path.is_ascii())
-            {
-                return Err(Blocked::write_or(
-                    line,
-                    format!(
-                        "RESTORE {read} from {}: a path without N is converted to the database's \
-                         code page first, where characters beyond ASCII can become \\ or /",
-                        shown(path.text)
-                    ),
-                    "Write the path as N'<path>'".into(),
-                    self.as_written(),
+            if !national && !value.is_ascii() {
+                return Err(refuse(
+                    "is a path without N, which is converted to the database's code page first, \
+                     where characters beyond ASCII can become \\ or /"
+                        .into(),
+                    "Write the path as N'<path>'",
                 ));
             }
-            if !value.is_some_and(|(path, _)| is_local_path(&path)) {
-                return Err(Blocked::write_or(
-                    line,
-                    format!(
-                        "RESTORE {read} from {} makes the server open a path on another host",
-                        shown(path.text)
-                    ),
-                    "Copy the backup to a disk on the server and name that path".into(),
-                    self.as_written(),
+            if !is_local_path(&value) {
+                return Err(refuse(
+                    "names a path on another host, which the server would open".into(),
+                    "Copy the backup to a disk on the server and name that path",
+                ));
+            }
+            if let Some(device) = device_named(&value) {
+                return Err(refuse(
+                    format!("names the Windows device {device}, not a file"),
+                    "Name a backup file on a disk of the server",
                 ));
             }
             at = at.after(3);
@@ -6136,8 +6178,8 @@ mod tests {
         ] {
             allowed_in_both(sql);
         }
-        const REASON: &str = "sp_server_diagnostics with a repeat interval other than 0 reports \
-                              again and again and never ends";
+        const REASON: &str = "sp_server_diagnostics reports once only with a repeat interval \
+                              of 0: from 5 s up it reports again and again and never ends";
         const INSTEAD: &str = "Leave @repeat_interval out, or pass 0, for one report";
         for sql in [
             "EXEC sp_server_diagnostics 5",
@@ -6345,7 +6387,8 @@ mod tests {
         ] {
             allowed_in_both(sql);
         }
-        const SQLPERF: &str = "DBCC SQLPERF with anything but LOGSPACE clears server statistics";
+        const SQLPERF: &str = "DBCC SQLPERF is taken only as LOGSPACE: with a statistics name \
+                               and CLEAR it resets server statistics";
         const CHECKIDENT: &str = "DBCC CHECKIDENT without NORESEED can reseed the table's identity";
         const CHECKCONSTRAINTS: &str = "DBCC CHECKCONSTRAINTS without a table or constraint \
                                         checks every constraint of every table in the database";
@@ -6361,6 +6404,22 @@ mod tests {
                 "DBCC SQLPERF(LOGSPACE)",
             ),
             ("DBCC SQLPERF(UMSSTATS)", SQLPERF, "DBCC SQLPERF(LOGSPACE)"),
+            // An empty quoted name names nothing; `""` is a string under QUOTED_IDENTIFIER OFF.
+            (
+                "DBCC CHECKCONSTRAINTS ([])",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS (\"\")",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS (dbo.[ ])",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
             ("DBCC SQLPERF LOGSPACE", SQLPERF, "DBCC SQLPERF(LOGSPACE)"),
             ("DBCC SQLPERF(@x)", SQLPERF, "DBCC SQLPERF(LOGSPACE)"),
             (
@@ -6500,84 +6559,118 @@ mod tests {
                             as written";
         const ELSEWHERE: &str = "Copy the backup to a disk on the server and name that path, or \
                                  rerun with --allow-write to run it as written";
-        // A share or a URL, shown as written.
-        for (sql, read, path) in [
+        // A share or a URL, named by its place, never shown: a URL can carry a signed token (R84).
+        for (sql, read, disk) in [
             (
                 r"RESTORE HEADERONLY FROM DISK = N'\\host\share\s.bak'",
                 "HEADERONLY",
-                r"N'\\host\share\s.bak'",
+                1,
             ),
             (
                 r"RESTORE FILELISTONLY FROM DISK = N'//host/share/s.bak'",
                 "FILELISTONLY",
-                r"N'//host/share/s.bak'",
+                1,
             ),
             (
                 r"RESTORE LABELONLY FROM DISK = N'  /\host\s.bak'",
                 "LABELONLY",
-                r"N'  /\host\s.bak'",
+                1,
             ),
             (
                 r"RESTORE HEADERONLY FROM DISK = N'C:\a.bak', DISK = N'\\?\UNC\h\s.bak'",
                 "HEADERONLY",
-                r"N'\\?\UNC\h\s.bak'",
+                2,
             ),
             (
                 r"RESTORE HEADERONLY FROM DISK = N'\??\UNC\h\s.bak'",
                 "HEADERONLY",
-                r"N'\??\UNC\h\s.bak'",
+                1,
             ),
             (
-                r"RESTORE HEADERONLY FROM DISK = 'https://acct.blob.core.windows.net/c/s.bak'",
+                "RESTORE HEADERONLY FROM DISK = \
+                 'https://acct.blob.core.windows.net/c/s.bak?sv=1&sig=SECRET_MARKER'",
                 "HEADERONLY",
-                r"'https://acct.blob.core.windows.net/c/s.bak'",
+                1,
             ),
             // A backslash at a line's end joins the lines: this is `\\host`.
             (
                 "RESTORE HEADERONLY FROM DISK = N'\\\\\r\n\\host\\s.bak'",
                 "HEADERONLY",
-                "N'\\\\\r\n\\host\\s.bak'",
+                1,
             ),
             (
                 "RESTORE HEADERONLY FROM DISK = N'\u{3000}\\\\host\\s.bak'",
                 "HEADERONLY",
-                "N'\u{3000}\\\\host\\s.bak'",
+                1,
             ),
         ] {
             let b = blocked_in_both(sql);
-            let reason =
-                format!("RESTORE {read} from {path} makes the server open a path on another host");
+            let reason = format!(
+                "RESTORE {read}'s DISK {disk} names a path on another host, which the server \
+                 would open"
+            );
             assert_eq!(
                 (b.reason.as_str(), b.advice.as_str()),
                 (reason.as_str(), ELSEWHERE),
                 "{sql}"
             );
+            assert!(!b.reason.contains("SECRET_MARKER"));
+        }
+        // R85: a Windows device is no backup file, whatever its extension or case.
+        for (sql, device) in [
+            (r"RESTORE HEADERONLY FROM DISK = N'NUL'", "NUL"),
+            (
+                r"RESTORE HEADERONLY FROM DISK = N'C:\Backup\nul.bak'",
+                "nul",
+            ),
+            (r"RESTORE HEADERONLY FROM DISK = N'C:Con . bak'", "Con"),
+            (r"RESTORE HEADERONLY FROM DISK = N'D:/x/COM1.bak'", "COM1"),
+            (r"RESTORE HEADERONLY FROM DISK = N'lpt9:'", "lpt9"),
+            (r"RESTORE HEADERONLY FROM DISK = N'AUX.'", "AUX"),
+            (
+                "RESTORE HEADERONLY FROM DISK = N'COM\u{b9}.bak'",
+                "COM\u{b9}",
+            ),
+            (r"RESTORE HEADERONLY FROM DISK = N'conout$'", "conout$"),
+        ] {
+            let b = blocked_in_both(sql);
+            assert_eq!(
+                (b.reason.as_str(), b.advice.as_str()),
+                (
+                    format!(
+                        "RESTORE HEADERONLY's DISK 1 names the Windows device {device}, not a file"
+                    )
+                    .as_str(),
+                    "Name a backup file on a disk of the server, or rerun with --allow-write to \
+                     run it as written"
+                ),
+                "{sql}"
+            );
+        }
+        for sql in [
+            r"RESTORE HEADERONLY FROM DISK = N'C:\Backup\nulls.bak'",
+            r"RESTORE HEADERONLY FROM DISK = N'C:\NUL\s.bak'",
+            r"RESTORE HEADERONLY FROM DISK = N'COM10.bak'",
+            r"RESTORE HEADERONLY FROM DISK = N'console.bak'",
+        ] {
+            allowed_in_both(sql);
         }
         // Slice 3's internal review: without the `N`, best fit turns `＼` into `\` and `：／` into
         // `:/` on both servers, so a path beyond ASCII is taken only with it.
         allowed_in_both("RESTORE HEADERONLY FROM DISK = N'D:\\Bäckup\\＼＼s.bak'");
-        for (sql, path) in [
-            (
-                "RESTORE HEADERONLY FROM DISK = '＼＼host＼share＼s.bak'",
-                "'＼＼host＼share＼s.bak'",
-            ),
-            (
-                "RESTORE HEADERONLY FROM DISK = 'http：／／host/s.bak'",
-                "'http：／／host/s.bak'",
-            ),
-            (
-                "RESTORE HEADERONLY FROM DISK = '¥¥host¥s.bak'",
-                "'¥¥host¥s.bak'",
-            ),
+        for (sql, disk) in [
+            ("RESTORE HEADERONLY FROM DISK = '＼＼host＼share＼s.bak'", 1),
+            ("RESTORE HEADERONLY FROM DISK = 'http：／／host/s.bak'", 1),
+            ("RESTORE HEADERONLY FROM DISK = '¥¥host¥s.bak'", 1),
             (
                 "RESTORE HEADERONLY FROM DISK = N'C:\\a.bak', DISK = 'D:\\Bäckup\\s.bak'",
-                "'D:\\Bäckup\\s.bak'",
+                2,
             ),
         ] {
             let b = blocked_in_both(sql);
             let reason = format!(
-                "RESTORE HEADERONLY from {path}: a path without N is converted to the database's \
-                 code page first, where characters beyond ASCII can become \\ or /"
+                "RESTORE HEADERONLY's DISK {disk} is a path without N, which is converted to the \
+                 database's code page first, where characters beyond ASCII can become \\ or /"
             );
             assert_eq!(
                 (b.reason.as_str(), b.advice.as_str()),

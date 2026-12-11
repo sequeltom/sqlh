@@ -14514,6 +14514,33 @@ mod live {
                 r.stdout
             );
             assert!(!r.stdout.contains("later:int"), "{read}: {}", r.stdout);
+            // In its own batch (R87): uncaught, the 297 ends the batch, so nothing after it runs.
+            let uncaught = format!("{read}\nSELECT 'same batch' AS marker");
+            let r = reader.run(&["--continue-on-error", "-Q", &uncaught]);
+            assert_eq!(r.code, 1, "{read}: {}{}", r.stdout, r.stderr);
+            assert!(r.stdout.contains("-- error 297 "), "{read}: {}", r.stdout);
+            assert!(!r.stdout.contains("marker:"), "{read}: {}", r.stdout);
+            // Caught, the handler and what follows run inside the wrapper, which the error left
+            // open but uncommittable (XACT_STATE() -1, so a write fails), and the batch's end
+            // rolls it back (3998): nothing runs outside it.
+            let caught = format!(
+                "BEGIN TRY\n{read}\nEND TRY\nBEGIN CATCH\nSELECT ERROR_NUMBER() AS e, \
+                 @@TRANCOUNT AS tc, XACT_STATE() AS xs\nEND CATCH\n\
+                 SELECT @@TRANCOUNT AS tc_after"
+            );
+            let r = reader.run(&["--continue-on-error", "-Q", &caught]);
+            assert_eq!(r.code, 1, "{read}: {}{}", r.stdout, r.stderr);
+            for wanted in [
+                "e:int\ttc:int\txs:smallint\n297\t1\t-1\n",
+                "tc_after:int\n1\n",
+                "-- error 3998 ",
+            ] {
+                assert!(
+                    r.stdout.contains(wanted),
+                    "{read}: no {wanted:?} in {}",
+                    r.stdout
+                );
+            }
         }
     }
 
@@ -16492,17 +16519,23 @@ mod live {
                 r.stdout
             );
 
-            // A call, on a session that doesn't exist: the server's answer, not 6115.
-            let (error, text) =
-                tool_text(&mcp.call(2, "query", json!({"sql": "KILL 32000 WITH STATUSONLY"})));
+            // A call, on another server's idle session (R89: not a fixed id, which a busy
+            // server can have given out): the same report, not 6115.
+            let mut other = Mcp::on(&p);
+            let theirs =
+                ok_document(&other.call(1, "query", json!({"sql": who, "format": "json"})));
+            let idle = result_sets(&theirs)[0][0]["spid"]
+                .as_i64()
+                .expect("a session id");
+            let kill = format!("KILL {idle} WITH STATUSONLY");
+            let (error, text) = tool_text(&mcp.call(2, "query", json!({ "sql": kill })));
             assert!(error, "{text}");
-            assert!(
-                text.contains(
-                    "-- error 6106 (severity 16, state 2, line 1): Process ID 32000 is \
-                     not an active process ID.\n"
-                ),
-                "{text}"
+            let report = format!(
+                "-- error 6120 (severity 16, state 1, line 1): Status report cannot be obtained. \
+                 Rollback operation for Process ID {idle} is not in progress.\n"
             );
+            assert!(text.contains(&report), "{text}");
+            drop(other);
             // The session still serves calls, with its wrapper back.
             let again = ok_document(&mcp.call(3, "query", json!({"sql": who, "format": "json"})));
             assert_eq!(again["connect_ms"], 0, "the same connection: {again}");

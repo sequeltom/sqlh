@@ -93,7 +93,8 @@ const TOOLS: &[Tool] = &[
         id: Id::Query,
         name: "query",
         description: "Run read-only T-SQL on SQL Server. A read-only guard refuses writes, and \
-            everything runs in a transaction that is rolled back. Several batches separated by \
+            everything runs in a transaction that is rolled back, but for `KILL n WITH \
+            STATUSONLY` alone in a call, which ends nothing. Several batches separated by \
             GO are allowed; temp tables last only within one call. The result is sqlh's compact \
             text: `-- ` lines are metadata, the header is name:type, rows are tab-separated, \
             NULL is NULL, and the last line is the status: `-- ok:`, `-- partial:` or \
