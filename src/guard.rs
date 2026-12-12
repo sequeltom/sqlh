@@ -1312,20 +1312,24 @@ fn is_local_path(path: &str) -> bool {
     !shared && !nt_namespace && !path.contains("://")
 }
 
-/// A path as Windows reads its start: past spaces and control characters of any kind.
+/// A path's start as the guard reads it: past spaces and control characters of any kind. Windows
+/// keeps a leading space (R97), so this is the guard's policy, not Windows' reading: skipping
+/// them can only refuse more.
 fn path_start(path: &str) -> &str {
     path.trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
 }
 
-/// Whether a path is in a Windows namespace, `\\?\`, `\\.\` or `\??\` (either separator), which
-/// `is_local_path` refuses: such a path can lead to a share or a device as well as a local file,
-/// so its refusal can't say which (R93).
+/// Whether a path starts with a Windows namespace prefix, `\\?\`, `\\.\` or `\??\` (either
+/// separator), which `is_local_path` refuses: such a path can lead to a share or a device as well
+/// as a local file, so its refusal can't say which (R93). `\\?` and `\\.` alone are the root
+/// Windows makes of them (R97).
 fn in_namespace(path: &str) -> bool {
     let separator = |c: char| c == '\\' || c == '/';
-    let start: Vec<char> = path_start(path).chars().take(4).collect();
-    matches!(start.as_slice(), [a, b, c, d]
-        if separator(*a) && separator(*d)
-            && ((separator(*b) && matches!(c, '?' | '.')) || (*b == '?' && *c == '?')))
+    let mut start = path_start(path).chars();
+    let (a, b, c, d) = (start.next(), start.next(), start.next(), start.next());
+    let win32 = b.is_some_and(separator) && matches!(c, Some('?' | '.')) && d.is_none_or(separator);
+    let nt = b == Some('?') && c == Some('?') && d.is_some_and(separator);
+    a.is_some_and(separator) && (win32 || nt)
 }
 
 /// The Windows device a backup's path names, if its last part is one (R85): `CON`, `PRN`,
@@ -2840,7 +2844,7 @@ impl<'a> Guard<'a> {
             }
             if in_namespace(&value) {
                 return Err(refuse(
-                    r"names a path in a Windows namespace (\\?\, \\.\ or \??\), which can lead to a share or a device as well as a file".into(),
+                    r"starts with a Windows namespace prefix (\\?\, \\.\ or \??\), which can lead to a share or a device as well as a file".into(),
                     r"Name the file by its drive path, as D:\Backup\<file>.bak",
                 ));
             }
@@ -6655,10 +6659,11 @@ mod tests {
             (r"RESTORE HEADERONLY FROM DISK = N'\\.\NUL'", 1),
             (r"RESTORE HEADERONLY FROM DISK = N' //?/C:/s.bak'", 1),
             (r"RESTORE HEADERONLY FROM DISK = N'/??/C:\s.bak'", 1),
+            (r"RESTORE HEADERONLY FROM DISK = N'\\?'", 1),
         ] {
             let b = blocked_in_both(sql);
             let reason = format!(
-                r"RESTORE HEADERONLY's DISK {disk} names a path in a Windows namespace (\\?\, \\.\ or \??\), which can lead to a share or a device as well as a file"
+                r"RESTORE HEADERONLY's DISK {disk} starts with a Windows namespace prefix (\\?\, \\.\ or \??\), which can lead to a share or a device as well as a file"
             );
             assert_eq!(
                 (b.reason.as_str(), b.advice.as_str()),
@@ -6841,7 +6846,11 @@ mod tests {
             (r"/\?/C:\s", true),
             (" \t\\\\?\\C:", true),
             (r"\\host\share", false),
-            (r"\\?", false),
+            // R97: Windows makes the namespace's root of these.
+            (r"\\?", true),
+            ("//.", true),
+            (r"\\?x", false),
+            (r"\??", false),
             (r"\?\C:\s", false),
             (r"C:\?\s", false),
             ("", false),
