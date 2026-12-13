@@ -75,32 +75,52 @@ Expect 'an uppercase commit id' (Decide $a ('B' * 40) @(M 'docs/PLAN.md')) $true
 # Runs $Body in a new folder at $Path and removes it after: only a folder this call made, so a
 # stale one of the same name stays (R81), and the location goes back only if it was entered.
 function Invoke-InNewFolder([string]$Path, [scriptblock]$Body) {
-    New-Item -ItemType Directory $Path | Out-Null
+    New-Item -ItemType Directory -Path $Path | Out-Null
     try {
-        Push-Location $Path
+        # Literal: a temporary root like build[1] is otherwise a wildcard, which can enter or
+        # remove a sibling such as build1 (R90).
+        Push-Location -LiteralPath $Path
         try { & $Body } finally { Pop-Location }
     }
     finally {
-        Remove-Item -Recurse -Force $Path -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+# A temporary root with brackets, beside a sibling its wildcard would match: the call works in
+# its own folder, removes it, and leaves the sibling alone (R90).
+$tag = [guid]::NewGuid().ToString('N')
+$bracketed = Join-Path ([IO.Path]::GetTempPath()) "sqlh-ci-changes-$tag-[1]"
+$sibling = Join-Path ([IO.Path]::GetTempPath()) "sqlh-ci-changes-$tag-1"
+New-Item -ItemType Directory -Path $bracketed, (Join-Path $sibling 'scratch') | Out-Null
+try {
+    Set-Content -LiteralPath (Join-Path $sibling 'scratch\keep.txt') 'keep'
+    $inside = $null
+    Invoke-InNewFolder (Join-Path $bracketed 'scratch') { $script:inside = (Get-Location).Path }
+    Expect 'a bracketed root: the body runs in its own folder' $inside (Join-Path $bracketed 'scratch')
+    Expect 'a bracketed root: its folder is removed' (Test-Path -LiteralPath (Join-Path $bracketed 'scratch')) $false
+    Expect 'a bracketed root: the sibling is kept' (Test-Path -LiteralPath (Join-Path $sibling 'scratch\keep.txt')) $true
+}
+finally {
+    Remove-Item -LiteralPath $bracketed, $sibling -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # A folder already there: the call fails, and the folder, its file and the location are kept.
 $stale = Join-Path ([IO.Path]::GetTempPath()) "sqlh-ci-changes-stale-$([guid]::NewGuid().ToString('N'))"
-New-Item -ItemType Directory $stale | Out-Null
+New-Item -ItemType Directory -Path $stale | Out-Null
 try {
-    Set-Content (Join-Path $stale 'keep.txt') 'keep'
+    Set-Content -LiteralPath (Join-Path $stale 'keep.txt') 'keep'
     $here = (Get-Location).Path
     $ran = $false
     $failed = $false
     try { Invoke-InNewFolder $stale { $script:ran = $true } } catch { $failed = $true }
     Expect 'a folder already there: the call fails' $failed $true
     Expect 'a folder already there: the body never runs' $ran $false
-    Expect 'a folder already there: it is kept' (Test-Path (Join-Path $stale 'keep.txt')) $true
+    Expect 'a folder already there: it is kept' (Test-Path -LiteralPath (Join-Path $stale 'keep.txt')) $true
     Expect 'a folder already there: the location is kept' (Get-Location).Path $here
 }
 finally {
-    Remove-Item -Recurse -Force $stale -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stale -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Real git, in a repository of its own: two tips that diverged from one base, one with a code

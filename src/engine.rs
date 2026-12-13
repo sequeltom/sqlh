@@ -16,8 +16,8 @@
 //! - **Retry:** a reused connection that turns out dead at the setup or the `USE` (a network
 //!   drop, a session a DBA killed, a reset the server didn't acknowledge, a connection gone
 //!   silent) is replaced and the call run again, once, silently: nothing of the call has run,
-//!   and every call is a read in a rolled-back wrapper. A failure after that point is the
-//!   call's own.
+//!   and every call is a read, in a rolled-back wrapper or, for the one read a transaction
+//!   breaks, alone (`run::RunPolicy::alone`). A failure after that point is the call's own.
 //! - **After the call:** a connection the driver kept is put back, with its wrapper rolled back
 //!   if a cancel left it open; one the driver marked dead, or one past its settle bound, is
 //!   dropped (decision 17, amended). A cancelled call gets `SETTLE_GRACE` to settle; past it,
@@ -490,7 +490,8 @@ mod tests {
     use std::rc::Rc;
 
     /// Settings for a profile on the fake server, as the CLI's defaults resolve them:
-    /// read-only, so every call runs in the wrapper transaction.
+    /// read-only, so every call runs in the wrapper transaction but a lone
+    /// `KILL n WITH STATUSONLY`.
     fn settings(fake: &Fake) -> Settings {
         Settings {
             connect: fake_server::options(fake.server.clone()),
@@ -1430,6 +1431,38 @@ mod tests {
                 assert!(is_setup(setup) && setup.ends_with(&wanted), "{setup}");
             }
         }
+    }
+
+    // Decision 26(d): a call whose SQL is a read that a transaction breaks (`KILL n WITH
+    // STATUSONLY`) gets the setup without the wrapper's BEGIN TRANSACTION, so nothing is rolled
+    // back after it and its connection goes back to the pool as it is; the next call, on the same
+    // connection, gets the reset and its wrapper again.
+    #[test]
+    fn a_call_that_runs_alone_gets_no_wrapper_and_the_next_one_does() {
+        let fake = serve_pool(Vec::new());
+        let engine = serving_mcp(&fake, DEFAULT_POOL, 30);
+        let kill = "KILL 53 WITH STATUSONLY";
+        let (first, second) = block_on(async {
+            let first = call(&engine, kill, 30, &Cancel::new()).await;
+            (first, plain(&engine).await)
+        });
+        assert_eq!(first.exit, Exit::Ok, "{}", first.text);
+        assert_ok(&second);
+        assert_eq!(fake.accepted(), 1);
+        assert_eq!(fake.resets(0), [false, false, true, false, false]);
+        let sql = fake.sql(0);
+        assert!(
+            sql[0].starts_with("SET ANSI_NULLS ON;")
+                && sql[0].ends_with(" SET TRANSACTION ISOLATION LEVEL READ COMMITTED;"),
+            "{sql:?}"
+        );
+        assert!(is_setup(&sql[2]), "{sql:?}");
+        assert_eq!(
+            [&sql[1], &sql[3], &sql[4]],
+            [kill, "SELECT 1", ROLLBACK],
+            "{sql:?}"
+        );
+        assert!(!fake.in_transaction(0));
     }
 
     // An MCP call's `database` is switched to with a USE of its own, after the setup and

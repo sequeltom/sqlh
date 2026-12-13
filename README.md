@@ -15,7 +15,7 @@ Status: early (0.x). Releases are signed and tested, and the output format is ve
 
 ## Safety: read this first
 
-Read-only mode **guards against accidents; it is not a security boundary.** Before anything runs, sqlh refuses the SQL it knows writes, and it runs everything inside a transaction that it rolls back. That stops a confused agent from changing data. It can't stop a determined one with the same login: in the middle of a batch, a statement sqlh has no rule for still reaches the server, and some effects survive a rollback.
+Read-only mode **guards against accidents; it is not a security boundary.** Before anything runs, sqlh refuses the SQL it knows writes, and it runs everything inside a transaction that it rolls back, except one status report (`KILL n WITH STATUSONLY`, alone) that can't run in one and changes nothing. That stops a confused agent from changing data. It can't stop a determined one with the same login: in the middle of a batch, a statement sqlh has no rule for still reaches the server, and some effects survive a rollback.
 
 **Give agents a login with only the permissions they need**, for example `db_datareader` and `VIEW DEFINITION` ([A login for the agent](#a-login-for-the-agent) has the script). The database is the enforcement boundary. A new profile refuses writes altogether; a profile changed to allow them (`--write-policy flag`) still needs `--allow-write` on each run.
 
@@ -169,7 +169,7 @@ What `sqlh` does that `sqlcmd` doesn't, because the reader is a model with a lim
 - **Output sized for a model's context.** Compact typed text (or json or csv), hard limits on rows, value length and total size, and hidden rows counted, so the agent knows what it didn't see and how to get the rest.
 - **A last line that says whether to trust the answer.** `-- ok`, `-- partial` or `-- failed (exit N)`; output without it is incomplete.
 - **Errors an agent can act on.** Exit codes with a meaning, errors mapped back to the input's file and line, and refusals and connection errors that say what to do next.
-- **Read-only by default.** A guard refuses the SQL it knows writes before anything runs, everything runs in a transaction that is rolled back, and new profiles refuse writes. The database's permissions stay the real boundary.
+- **Read-only by default.** A guard refuses the SQL it knows writes before anything runs, everything runs in a transaction that is rolled back (but for one status report that can't, `KILL n WITH STATUSONLY`, which changes nothing), and new profiles refuse writes. The database's permissions stay the real boundary.
 - **No secrets in the transcript.** No password on the command line; passwords live in Windows Credential Manager and are only ever sent to the server and login they were saved for.
 - **Never stuck.** No prompts, timeouts by default, a 10 s limit on waiting for a lock, fast connect failures, and cancelling works at any point; killing sqlh stops the server's work too.
 - **The schema in one call.** `describe`, `def`, `deps`, `tables`, `find`, `dbs` and `info` answer what hand-written catalog queries took several calls and guesses to.

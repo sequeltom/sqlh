@@ -1,7 +1,8 @@
 //! The tools (docs/mcp-mode.md §4): their definitions, the checks on a call's arguments, and a
 //! call run through the engine into an output held in memory. Every tool is a read (owner
-//! decision 16): the user's SQL goes through the guard and the rolled-back wrapper, and the
-//! schema commands are sqlh's own SQL, read-only too.
+//! decision 16): the user's SQL goes through the guard and the rolled-back wrapper (but for
+//! `KILL n WITH STATUSONLY` alone, which a transaction breaks: decision 26(d)), and the schema
+//! commands are sqlh's own SQL, read-only too.
 
 use std::time::Instant;
 
@@ -92,7 +93,8 @@ const TOOLS: &[Tool] = &[
         id: Id::Query,
         name: "query",
         description: "Run read-only T-SQL on SQL Server. A read-only guard refuses writes, and \
-            everything runs in a transaction that is rolled back. Several batches separated by \
+            everything runs in a transaction that is rolled back, but for `KILL n WITH \
+            STATUSONLY` alone in a call, which ends nothing. Several batches separated by \
             GO are allowed; temp tables last only within one call. The result is sqlh's compact \
             text: `-- ` lines are metadata, the header is name:type, rows are tab-separated, \
             NULL is NULL, and the last line is the status: `-- ok:`, `-- partial:` or \

@@ -551,12 +551,15 @@ const BLOCKED: &[&str] = &[
 /// Read-only system procedures that may be executed, each named exactly: a prefix such as
 /// `xp_` would also admit `xp_cmdshell` and `xp_instance_regwrite`. A procedure is here
 /// because it only reads, not because a login may run it: that is the server's call (PLAN.md,
-/// Phase 6). Those that write when given one argument are in `ARG_CHECKS` too.
+/// Phase 6). Those whose arguments decide whether they only read are in `ARG_CHECKS` too.
 const PROCS: &[&str] = &[
+    "SP_AUTOSTATS",
+    "SP_CHANGE_USERS_LOGIN",
     "SP_COLUMNS",
     "SP_CONFIGURE",
     "SP_DATABASES",
     "SP_DATATYPE_INFO",
+    "SP_DBFIXEDROLEPERMISSION",
     "SP_DEPENDS",
     "SP_DESCRIBE_FIRST_RESULT_SET",
     "SP_DESCRIBE_UNDECLARED_PARAMETERS",
@@ -568,20 +571,29 @@ const PROCS: &[&str] = &[
     "SP_HELPFILE",
     "SP_HELPFILEGROUP",
     "SP_HELPINDEX",
+    "SP_HELPLINKEDSRVLOGIN",
+    "SP_HELPLOGINS",
+    "SP_HELPNTGROUP",
     "SP_HELPROLE",
     "SP_HELPROLEMEMBER",
     "SP_HELPROTECT",
+    "SP_HELPSERVER",
+    "SP_HELPSRVROLE",
+    "SP_HELPSRVROLEMEMBER",
     "SP_HELPSTATS",
     "SP_HELPTEXT",
     "SP_HELPTRIGGER",
     "SP_HELPUSER",
+    "SP_LINKEDSERVERS",
     "SP_LOCK",
     "SP_PKEYS",
     "SP_READERRORLOG",
+    "SP_SERVER_DIAGNOSTICS",
     "SP_SERVER_INFO",
     "SP_SPACEUSED",
     "SP_SPECIAL_COLUMNS",
     "SP_SPROC_COLUMNS",
+    "SP_SRVROLEPERMISSION",
     "SP_STORED_PROCEDURES",
     "SP_TABLES",
     "SP_WHO",
@@ -592,39 +604,146 @@ const PROCS: &[&str] = &[
     "XP_READERRORLOG",
 ];
 
-/// An allowlisted procedure that writes when it is given one argument, named or as the second
-/// positional one.
+/// Read-only Agent and Database Mail procedures (the msdb rule, decision 26(a)). They exist only
+/// in msdb, so only `msdb.dbo.<name>` is taken: a bare name would find none, or a user's
+/// procedure of that name in the current database.
+const MSDB_PROCS: &[&str] = &[
+    "SP_HELP_ALERT",
+    "SP_HELP_JOB",
+    "SP_HELP_JOBACTIVITY",
+    "SP_HELP_JOBHISTORY",
+    "SP_HELP_JOBSTEP",
+    "SP_HELP_OPERATOR",
+    "SYSMAIL_HELP_QUEUE_SP",
+    "SYSMAIL_HELP_STATUS_SP",
+];
+
+/// An allowlisted procedure whose arguments decide whether it only reads.
 struct ArgCheck {
     /// The procedure, upper case, as in `PROCS`.
     name: &'static str,
-    /// The argument that makes it write, upper case.
-    param: &'static str,
-    /// Why the call is refused when it passes the argument.
+    rule: ArgRule,
+    /// Why the call is refused when its arguments break the rule.
     reason: &'static str,
     /// What to do instead.
     instead: &'static str,
+    /// Whether the refusal offers `--allow-write`: not for one that is no write.
+    offers_write: bool,
+}
+
+/// What a call's arguments must be (`Guard::breaks`). A value is taken only as one literal token,
+/// compared in ASCII: what the servers would read the same by collation is refused, which can only
+/// refuse more.
+enum ArgRule {
+    /// No `param`, named or as the second positional argument, unless its value is a string
+    /// literal that is one of `unless` (upper case), in any case.
+    Without {
+        param: &'static str,
+        unless: &'static [&'static str],
+    },
+    /// No argument (when `optional`), or exactly one: `param`, named or positional, whose value is
+    /// `value`.
+    Only {
+        param: &'static str,
+        value: Literal,
+        optional: bool,
+    },
+}
+
+/// A value `ArgRule::Only` takes.
+#[derive(Clone, Copy)]
+enum Literal {
+    /// The number `0`, so written.
+    Zero,
+    /// A string literal, with or without the `N`, that is this word (upper case) in any case.
+    Str(&'static str),
+}
+
+impl Literal {
+    fn is(self, token: &Token<'_>) -> bool {
+        match self {
+            Literal::Zero => token.kind == Kind::Num && token.text == "0",
+            Literal::Str(word) => is_string(token, word),
+        }
+    }
+}
+
+/// Whether `token` is a string literal (not a `"..."` one) holding `word` (upper case), in any case.
+fn is_string(token: &Token<'_>, word: &str) -> bool {
+    token.kind == Kind::Str
+        && string_value(token).is_some_and(|(value, _)| value.eq_ignore_ascii_case(word))
 }
 
 const ARG_CHECKS: &[ArgCheck] = &[
     ArgCheck {
         name: "SP_CONFIGURE",
-        param: "@CONFIGVALUE",
+        rule: ArgRule::Without {
+            param: "@CONFIGVALUE",
+            unless: &[],
+        },
         reason: "sp_configure with @configvalue (named, or as the second argument) changes a \
                  server setting",
         instead: "Read sys.configurations to see every setting, advanced ones too",
+        offers_write: true,
     },
     ArgCheck {
         name: "SP_SPACEUSED",
-        param: "@UPDATEUSAGE",
-        reason: "sp_spaceused with @updateusage (named, or as the second argument) runs DBCC \
-                 UPDATEUSAGE, which writes",
-        instead: "Leave @updateusage out to only read sizes",
+        rule: ArgRule::Without {
+            param: "@UPDATEUSAGE",
+            unless: &["FALSE"],
+        },
+        reason: "sp_spaceused with @updateusage other than 'false' (named, or as the second \
+                 argument) runs DBCC UPDATEUSAGE, which writes",
+        instead: "Leave @updateusage out, or pass 'false', to only read sizes",
+        offers_write: true,
+    },
+    // The display form; `@flagc` turns automatic statistics updates on or off.
+    ArgCheck {
+        name: "SP_AUTOSTATS",
+        rule: ArgRule::Without {
+            param: "@FLAGC",
+            unless: &[],
+        },
+        reason: "sp_autostats with @flagc (named, or as the second argument) turns automatic \
+                 statistics updates on or off",
+        instead: "Leave @flagc out to only list the settings",
+        offers_write: true,
+    },
+    // With a repeat interval of 5 or more it reports again and again and never ends: a wait of
+    // the caller's choosing (command-categories.md §6.4). The one-shot form takes about 5 s on the
+    // server (5,005 to 5,043 ms on SQL Server 2016 and 2025, §10 item 4), allowed in sqlh mcp too
+    // (decision 26(a1)).
+    ArgCheck {
+        name: "SP_SERVER_DIAGNOSTICS",
+        rule: ArgRule::Only {
+            param: "@REPEAT_INTERVAL",
+            value: Literal::Zero,
+            optional: true,
+        },
+        reason: "sp_server_diagnostics reports once only with a repeat interval of 0: from 5 s \
+                 up it reports again and again and never ends",
+        instead: "Leave @repeat_interval out, or pass 0, for one report",
+        offers_write: false,
+    },
+    // Its other actions map users to logins; `Report` only lists orphaned users, and refuses any
+    // other argument with it (its source, read on both servers).
+    ArgCheck {
+        name: "SP_CHANGE_USERS_LOGIN",
+        rule: ArgRule::Only {
+            param: "@ACTION",
+            value: Literal::Str("REPORT"),
+            optional: false,
+        },
+        reason: "sp_change_users_login with anything but 'Report' alone changes which login a \
+                 user maps to",
+        instead: "Pass only 'Report' to list the orphaned users",
+        offers_write: true,
     },
 ];
 
 /// The words of `STATEMENT_START` that T-SQL doesn't reserve, so a procedure's argument may
 /// be one of them written bare, as a string (`EXEC sp_configure GET, 1`). Where an argument's
-/// value goes, `passes_argument` reads one as the value, not as the next statement. That can
+/// value goes, `breaks` reads one as the value, not as the next statement. That can
 /// only refuse more: the main loop still checks every token, and a statement one of them
 /// starts there is refused anyway (`BLOCKED`, or `GET` and `MOVE`, which start only
 /// `CONVERSATION` statements) or is no statement (`THROW` must follow a `;`, which ends the
@@ -711,7 +830,7 @@ fn check_physical_stats(line: u32, lex: &Lexer<'_>) -> Result<(), Blocked> {
 /// token of the first or the fifth that isn't its literal, and a call's own `sys` is such a token,
 /// so a scan reads past another call only in those three, where it counts them. So no token is
 /// read by more than `MAX_STATS_NAMED + 1` scans and the work stays linear, as in
-/// `passes_argument`. Only a name with its `(` counts, which is all that starts a scan: any name
+/// `Guard::breaks`. Only a name with its `(` counts, which is all that starts a scan: any name
 /// beyond ASCII spells this one (`names`), and a subquery of such columns is no call.
 fn read_stats_call(scan: Lexer<'_>) -> StatsCall {
     let mut depth = 0usize;
@@ -1066,14 +1185,193 @@ fn added_to_a_module_or_column(after: &Lexer<'_>) -> Option<&'static str> {
     }
 }
 
-/// DBCC commands that only read.
+/// DBCC commands that only read; those of `DBCC_CHECKED` only in the form `dbcc_form` takes.
+/// `MEMORYSTATUS` returns over a hundred small results (119 on SQL Server 2016, 141 on 2025), past
+/// `--max-results`' default; the memory views say the same in a few (decision 26(c)).
 const DBCC_READ: &[&str] = &[
+    "CHECKCONSTRAINTS",
+    "CHECKIDENT",
     "INPUTBUFFER",
+    "MEMORYSTATUS",
     "OPENTRAN",
     "SHOW_STATISTICS",
+    "SQLPERF",
     "TRACESTATUS",
     "USEROPTIONS",
 ];
+
+/// The DBCC commands of `DBCC_READ` whose arguments decide whether they only read, each with the
+/// form that does, as a refusal shows it (decision 26(a), command-categories.md §6.1).
+const DBCC_CHECKED: &[(&str, &str)] = &[
+    (
+        "CHECKCONSTRAINTS",
+        "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+    ),
+    ("CHECKIDENT", "DBCC CHECKIDENT (N'<table>', NORESEED)"),
+    ("SQLPERF", "DBCC SQLPERF(LOGSPACE)"),
+];
+
+/// Why a DBCC command of `DBCC_CHECKED` in another form doesn't only read, for its refusal.
+fn dbcc_otherwise(command: &str) -> &'static str {
+    match command {
+        "CHECKCONSTRAINTS" => {
+            "without a table or constraint checks every constraint of every table in the database"
+        }
+        "CHECKIDENT" => "without NORESEED can reseed the table's identity",
+        _ => {
+            "is taken only as LOGSPACE: with a statistics name and CLEAR it resets server statistics"
+        }
+    }
+}
+
+/// Whether a DBCC command of `DBCC_CHECKED` (`command`, upper case) is in the form that only reads;
+/// `args` is just past the command's word. Only the literal form passes, and what follows it is
+/// read by the main loop as any statement is.
+fn dbcc_form(command: &str, args: &Lexer<'_>) -> bool {
+    let mut at = args.clone();
+    if at.next().is_none_or(|t| t.kind != Kind::Punct('(')) {
+        return false;
+    }
+    let shaped = match command {
+        "SQLPERF" => at
+            .next()
+            .is_some_and(|t| t.is_word("LOGSPACE") || is_string(&t, "LOGSPACE")),
+        "CHECKIDENT" => {
+            object_named(&mut at)
+                && at.next().is_some_and(|t| t.kind == Kind::Punct(','))
+                && at.next().is_some_and(|t| t.is_word("NORESEED"))
+        }
+        // Its options (ALL_CONSTRAINTS, ALL_ERRORMSGS, NO_INFOMSGS) only change what it reports.
+        "CHECKCONSTRAINTS" => return object_named(&mut at) && at.kind(0) == Some(Kind::Punct(')')),
+        _ => false,
+    };
+    if !shaped || at.next().is_none_or(|t| t.kind != Kind::Punct(')')) {
+        return false;
+    }
+    // SQLPERF and CHECKIDENT take NO_INFOMSGS and no other option.
+    if at.word_is(0, "WITH") {
+        if !at.word_is(1, "NO_INFOMSGS") {
+            return false;
+        }
+        at = at.after(2);
+    }
+    ends_a_statement(&at)
+}
+
+/// Whether the argument at `at` names one object: a nonblank string literal, or a name of
+/// one or more parts that is no reserved word, not a variable (whose value could be blank). It
+/// moves `at` past it.
+fn object_named(at: &mut Lexer<'_>) -> bool {
+    let Some(first) = at.ahead(0) else {
+        return false;
+    };
+    if first.kind == Kind::Str {
+        at.next();
+        return string_value(&first).is_some_and(|(value, _)| !value.trim().is_empty());
+    }
+    let mut parts = Dotted::new(at);
+    let mut named = false;
+    for t in parts.by_ref() {
+        match t.kind {
+            Kind::Punct('.') => {}
+            Kind::Word if !is_reserved(t.name) && !in_list(&["NULL", "DEFAULT"], t.name) => {
+                named = true;
+            }
+            // An empty or blank quoted name names nothing, and `""` is a string under
+            // QUOTED_IDENTIFIER OFF, where a backslash at a line's end joins its lines (R92).
+            Kind::Quoted
+                if t.name.trim().is_empty()
+                    || string_value(&t).is_some_and(|(value, _)| value.trim().is_empty()) =>
+            {
+                return false;
+            }
+            Kind::Quoted | Kind::Temp => named = true,
+            _ => return false,
+        }
+    }
+    *at = parts.rest();
+    named
+}
+
+/// Whether a backup's path names a file on the server's own disks (command-categories.md §6.2,
+/// local literal). Windows takes `\` and `/` alike, so two of them first name a share, `\\?\` and
+/// `\\.\` included; `\??\` is the NT namespace, where a share is `\??\UNC\`; `://` is a URL. What
+/// the path starts with is read past spaces and control characters of any kind, which can only
+/// refuse more.
+fn is_local_path(path: &str) -> bool {
+    let path = path_start(path);
+    let separator = |c: char| c == '\\' || c == '/';
+    let mut start = path.chars();
+    let first = start.next();
+    let second = start.next();
+    let shared = first.is_some_and(separator) && second.is_some_and(separator);
+    let nt_namespace = first.is_some_and(separator)
+        && second == Some('?')
+        && start.next() == Some('?')
+        && start.next().is_some_and(separator);
+    !shared && !nt_namespace && !path.contains("://")
+}
+
+/// A path's start as the guard reads it: past spaces and control characters of any kind. Windows
+/// keeps a leading space (R97), so this is the guard's policy, not Windows' reading: skipping
+/// them can only refuse more.
+fn path_start(path: &str) -> &str {
+    path.trim_start_matches(|c: char| c.is_whitespace() || c.is_control())
+}
+
+/// Whether a path starts with a Windows namespace prefix, `\\?\`, `\\.\` or `\??\` (either
+/// separator), which `is_local_path` refuses: such a path can lead to a share or a device as well
+/// as a local file, so its refusal can't say which (R93). `\\?` and `\\.` alone are the root
+/// Windows makes of them (R97).
+fn in_namespace(path: &str) -> bool {
+    let separator = |c: char| c == '\\' || c == '/';
+    let mut start = path_start(path).chars();
+    let (a, b, c, d) = (start.next(), start.next(), start.next(), start.next());
+    let win32 = b.is_some_and(separator) && matches!(c, Some('?' | '.')) && d.is_none_or(separator);
+    let nt = b == Some('?') && c == Some('?') && d.is_some_and(separator);
+    a.is_some_and(separator) && (win32 || nt)
+}
+
+/// The Windows device a backup's path names, if its last part is one (R85): `CON`, `PRN`,
+/// `AUX`, `NUL`, `COM0`–`COM9` and `LPT0`–`LPT9` (with `¹`, `²`, `³` too), `CONIN$` and
+/// `CONOUT$`, in any case, whatever follows a `.` or `:` and with trailing spaces and dots, which
+/// Windows ignores. A device is no backup file, and reading one can wait without end.
+fn device_named(path: &str) -> Option<&str> {
+    let path = match path.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    let last = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let base = last
+        .split(['.', ':'])
+        .next()
+        .unwrap_or(last)
+        .trim_end_matches([' ', '.']);
+    let upper = base.to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        upper.strip_prefix(prefix).is_some_and(|n| {
+            matches!(n, "¹" | "²" | "³") || (n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+        })
+    };
+    let device = matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT");
+    device.then_some(base)
+}
+
+/// Whether nothing at `at` continues the statement before it: the input's end, a `;`, or a word
+/// that starts the next statement (`WITH` excepted, which would be read as the statement's options).
+fn ends_a_statement(at: &Lexer<'_>) -> bool {
+    match at.ahead(0) {
+        None => true,
+        Some(t) => {
+            t.kind == Kind::Punct(';')
+                || (t.kind == Kind::Word && in_list(STATEMENT_START, t.name) && !t.is_word("WITH"))
+        }
+    }
+}
 
 /// What to read in place of a DBCC command not in `DBCC_READ` (command-categories.md §6.9). The
 /// guard runs before connecting, so it can't ask the server's version, and the refusal states
@@ -1340,6 +1638,28 @@ fn too_complex(line: u32, why: &str) -> Blocked {
 
 pub fn check(sql: &str, policy: Policy) -> Result<(), Blocked> {
     check_within(sql, policy, WORK_BASE, WORK_PER_BYTE)
+}
+
+/// Whether `sql`, a run's one batch, is a read that a transaction breaks, which then runs alone
+/// and without the wrapper (decision 26(d) as amended by decision 106, command-categories.md
+/// §6.2): exactly `KILL <session id> WITH STATUSONLY`, comments and one `;` allowed. Inside a
+/// transaction it is the servers' error 6115; alone it reports a rollback's progress and ends
+/// nothing (6120 when none is in progress), with `ALTER ANY CONNECTION` (§10 item 2). Nothing
+/// else runs with it, so nothing else needs the wrapper. Read in full only when it starts with
+/// `KILL`, so it costs a few tokens.
+pub fn runs_alone(sql: &str) -> bool {
+    let mut lex = Lexer::new(sql);
+    let mut next = || lex.next();
+    next().is_some_and(|t| t.is_word("KILL"))
+        && next().is_some_and(|t| {
+            t.kind == Kind::Num && !t.text.is_empty() && t.text.bytes().all(|b| b.is_ascii_digit())
+        })
+        && next().is_some_and(|t| t.is_word("WITH"))
+        && next().is_some_and(|t| t.is_word("STATUSONLY"))
+        && match next() {
+            None => true,
+            Some(t) => t.kind == Kind::Punct(';') && next().is_none(),
+        }
 }
 
 /// `check` with the work budget of each pass spelled out, so that tests can spend one.
@@ -2046,7 +2366,8 @@ impl<'a> Guard<'a> {
                 }
                 // Once something is held, a later keyword can't come first.
                 Kind::Word if held.is_none() => {
-                    if let Err(blocked) = self.classify(&token, &lex, depth, &mut open) {
+                    let before = named.as_ref();
+                    if let Err(blocked) = self.classify(&token, before, &lex, depth, &mut open) {
                         if open.is_empty() {
                             return Err(blocked);
                         }
@@ -2073,32 +2394,41 @@ impl<'a> Guard<'a> {
         }
     }
 
-    /// Classifies one word of the batch; `lex` is just past it. A write with a `TOP (` clause
-    /// is checked when the clause closes: it is added to `open` here (`depth` is the
-    /// parenthesis depth before the clause's own).
+    /// Classifies one word of the batch; `lex` is just past it, and `before` is the token before
+    /// it. A write with a `TOP (` clause is checked when the clause closes: it is added to `open`
+    /// here (`depth` is the parenthesis depth before the clause's own).
     fn classify(
         &self,
         token: &Token<'a>,
+        before: Option<&Token<'a>>,
         lex: &Lexer<'a>,
         depth: usize,
         open: &mut Vec<OpenTop>,
     ) -> Result<(), Blocked> {
         let mut buf = [0; KEYWORD_MAX];
         let line = token.line;
+        // `MERGE`'s own actions (`WHEN MATCHED THEN UPDATE SET ...`) write to its target, which its
+        // arm has checked. Nothing else puts one of them after `THEN`: in a `CASE` an expression
+        // goes there, and none starts with a reserved word.
+        let merge_action = before.is_some_and(|t| t.is_word("THEN"));
         match keyword(token.name, &mut buf) {
+            "INSERT" | "UPDATE" | "DELETE" if merge_action => {}
             "INSERT" => self.write_after_top(Write::Insert, line, lex, depth, open)?,
             "INTO" => self.require_scratch(line, lex, "INTO")?,
-            "UPDATE" => {
-                if lex.word_is(0, "STATISTICS") {
-                    return Err(self.blocked(line, "UPDATE STATISTICS"));
-                }
-                self.write_after_top(Write::Update, line, lex, depth, open)?;
+            // Statistics of a temp table are the session's own, and the rollback drops the table
+            // (decision 26(a)'s scratch additions).
+            "UPDATE" if lex.word_is(0, "STATISTICS") => {
+                self.require_scratch(line, &lex.after(1), "UPDATE STATISTICS")?;
             }
+            "UPDATE" => self.write_after_top(Write::Update, line, lex, depth, open)?,
             "DELETE" => self.write_after_top(Write::Delete, line, lex, depth, open)?,
             "TRUNCATE" => self.require_table(line, lex, "TRUNCATE TABLE")?,
             "ALTER" if lex.word_is(0, "TABLE") => {
                 let after = self.past_scratch(line, &lex.after(1), "ALTER TABLE")?;
                 self.check_switch(line, &after)?;
+            }
+            "ALTER" if lex.word_is(0, "INDEX") && lex.word_is(2, "ON") => {
+                self.require_scratch(line, &lex.after(3), "ALTER INDEX")?;
             }
             "ALTER" => return Err(self.blocked(line, &ddl_statement("ALTER", lex))),
             "CREATE" => {
@@ -2114,6 +2444,8 @@ impl<'a> Guard<'a> {
                 } else if j.word_is(0, "INDEX") && j.word_is(2, "ON") {
                     // CREATE INDEX name ON #t
                     self.require_scratch(line, &j.after(3), "CREATE INDEX")?;
+                } else if j.word_is(0, "STATISTICS") && j.word_is(2, "ON") {
+                    self.require_scratch(line, &j.after(3), "CREATE STATISTICS")?;
                 } else if j.word_is(0, "OR") && j.word_is(1, "ALTER") {
                     let what = ddl_statement("CREATE OR ALTER", &j.after(2));
                     return Err(self.blocked(line, &what));
@@ -2169,6 +2501,18 @@ impl<'a> Guard<'a> {
                 if !in_list(DBCC_READ, command) {
                     return Err(self.unknown_dbcc(line, command, lex));
                 }
+                if let Some((checked, form)) = DBCC_CHECKED
+                    .iter()
+                    .find(|(checked, _)| checked.eq_ignore_ascii_case(command))
+                    && !dbcc_form(checked, &lex.after(1))
+                {
+                    return Err(Blocked::write_or(
+                        line,
+                        format!("DBCC {checked} {}", dbcc_otherwise(checked)),
+                        format!("Write it as {form} to only read"),
+                        self.as_written(),
+                    ));
+                }
             }
             // Sequence allocation survives a rollback, so the wrapper can't undo it.
             "NEXT" if lex.spells(0, "VALUE") && lex.word_is(1, "FOR") => {
@@ -2183,6 +2527,48 @@ impl<'a> Guard<'a> {
             // Neither makes a MERGE, whose target can't be a reserved word: these are the join and
             // union hints (`INNER MERGE JOIN`, `OPTION (MERGE UNION)`).
             "MERGE" if is_merge_hint(lex) => {}
+            // `MERGE INTO #t` (decision 26(a)). Not reserved, so without `INTO` and a temp table
+            // after it, `merge` may be a column, and the arm below says so.
+            "MERGE" if lex.word_is(0, "INTO") => {
+                self.require_scratch(line, &lex.after(1), "MERGE INTO")?;
+            }
+            // Without `INTO`, `merge #t` can be a table named merge and its alias, so the temp
+            // table is taken only after `INTO`, where decision 61's check knows it. A global
+            // temp table, or a name a dot continues, is no scratch table even after `INTO`, so
+            // it keeps the blocked word's refusal.
+            "MERGE"
+                if lex.ahead(0).is_some_and(|t| {
+                    matches!(t.kind, Kind::Temp | Kind::Var) && !t.text.starts_with("##")
+                }) && lex.kind(1) != Some(Kind::Punct('.')) =>
+            {
+                return Err(Blocked::write_or(
+                    line,
+                    format!(
+                        "MERGE {} is read as a write to a temp table only after INTO",
+                        self.name_at(lex)
+                    ),
+                    format!("Write it as MERGE INTO {}", self.name_at(lex)),
+                    self.as_written(),
+                ));
+            }
+            // Read-only from a local file (decision 106).
+            "RESTORE" => self.check_restore(token, lex)?,
+            // The read `runs_alone` lets past the classifier, here with other SQL: it can't run
+            // in the wrapper, and the rest needs it (decision 26(d) as amended by 106).
+            "KILL"
+                if lex.kind(0) == Some(Kind::Num)
+                    && lex.word_is(1, "WITH")
+                    && lex.word_is(2, "STATUSONLY") =>
+            {
+                return Err(Blocked::write_or(
+                    line,
+                    "KILL ... WITH STATUSONLY runs only by itself, once: a transaction refuses \
+                     it (error 6115), and other SQL, a repeat or a compile-only check needs one"
+                        .into(),
+                    "Run it alone and once, with no other statement or batch".into(),
+                    self.as_written(),
+                ));
+            }
             // A message number is looked up in sys.messages, where 669 are event-logged: raised at
             // any severity up to 18, which needs no WITH LOG, it reaches the logs below, where an
             // Agent alert on its number or severity can page an operator or run a job (decision
@@ -2380,6 +2766,123 @@ impl<'a> Guard<'a> {
         Err(self.blocked(line, "ALTER TABLE ... SWITCH"))
     }
 
+    /// `RESTORE`, whose next word is at `after`: only the header reads from a local file pass
+    /// (decision 106), `RESTORE HEADERONLY | FILELISTONLY | LABELONLY FROM DISK = N'<path>'`, more
+    /// such disks, and `WITH FILE = <number>`. They ran inside the wrapper on SQL Server 2016 and
+    /// 2025 (command-categories.md §10 item 2) and need `CREATE DATABASE`.
+    fn check_restore(&self, token: &Token<'a>, after: &Lexer<'a>) -> Result<(), Blocked> {
+        let line = token.line;
+        let Some(read) = after
+            .word(0)
+            .and_then(|w| find_entry(&["HEADERONLY", "FILELISTONLY", "LABELONLY"], w))
+        else {
+            if after.word_is(0, "VERIFYONLY") {
+                return Err(Blocked::write_or(
+                    line,
+                    "RESTORE VERIFYONLY reads every page of the backup".into(),
+                    "Read its header with RESTORE HEADERONLY instead".into(),
+                    self.as_written(),
+                ));
+            }
+            return Err(Blocked::write(
+                line,
+                format!(
+                    "RESTORE is not allowed in read-only mode (if it is a column name, write it \
+                     as [{}])",
+                    shown(token.text)
+                ),
+            ));
+        };
+        let form = || {
+            Blocked::write_or(
+                line,
+                format!(
+                    "RESTORE {read} is taken only as RESTORE {read} FROM DISK = N'<path>' \
+                     [WITH FILE = <number>]"
+                ),
+                "Leave the other options out".into(),
+                self.as_written(),
+            )
+        };
+        if !after.word_is(1, "FROM") {
+            return Err(form());
+        }
+        let mut at = after.after(2);
+        let mut disk = 0u32;
+        loop {
+            if !at.word_is(0, "DISK") || at.kind(1) != Some(Kind::Punct('=')) {
+                return Err(form());
+            }
+            let Some(path) = at.ahead(2).filter(|t| t.kind == Kind::Str) else {
+                return Err(form());
+            };
+            disk += 1;
+            // A refusal names the disk by its place, never the path: a URL can carry a signed
+            // token (R84).
+            let refuse = |why: String, advice: &str| {
+                Blocked::write_or(
+                    line,
+                    format!("RESTORE {read}'s DISK {disk} {why}"),
+                    advice.into(),
+                    self.as_written(),
+                )
+            };
+            let Some((value, national)) = string_value(&path) else {
+                return Err(form());
+            };
+            // Without the `N` the path goes to the database's code page by best fit first, where
+            // `'＼＼host＼s'` arrives as `\\host\s` and `'：／／'` as `://` (both servers, found by
+            // slice 3's internal review): what it names depends on the code page, so only ASCII
+            // is read as written.
+            if !national && !value.is_ascii() {
+                return Err(refuse(
+                    "is a path without N, which is converted to the database's code page first, \
+                     where characters beyond ASCII can become \\ or /"
+                        .into(),
+                    "Write the path as N'<path>'",
+                ));
+            }
+            if in_namespace(&value) {
+                return Err(refuse(
+                    r"starts with a Windows namespace prefix (\\?\, \\.\ or \??\), which can lead to a share or a device as well as a file".into(),
+                    r"Name the file by its drive path, as D:\Backup\<file>.bak",
+                ));
+            }
+            if !is_local_path(&value) {
+                return Err(refuse(
+                    "names a path on another host, which the server would open".into(),
+                    "Copy the backup to a disk on the server and name that path",
+                ));
+            }
+            if let Some(device) = device_named(&value) {
+                return Err(refuse(
+                    format!("names the Windows device {device}, not a file"),
+                    "Name a backup file on a disk of the server",
+                ));
+            }
+            at = at.after(3);
+            if at.kind(0) != Some(Kind::Punct(',')) {
+                break;
+            }
+            at = at.after(1);
+        }
+        if at.word_is(0, "WITH") {
+            let number = at.ahead(3).filter(|t| {
+                t.kind == Kind::Num
+                    && !t.text.is_empty()
+                    && t.text.bytes().all(|b| b.is_ascii_digit())
+            });
+            if !at.word_is(1, "FILE") || at.kind(2) != Some(Kind::Punct('=')) || number.is_none() {
+                return Err(form());
+            }
+            at = at.after(4);
+        }
+        if !ends_a_statement(&at) {
+            return Err(form());
+        }
+        Ok(())
+    }
+
     /// `KEYWORD TABLE #t` is allowed; anything else after KEYWORD blocks. `after` is the
     /// position just past the keyword, which is on `line`.
     fn require_table(&self, line: u32, after: &Lexer<'a>, what: &str) -> Result<(), Blocked> {
@@ -2403,9 +2906,49 @@ impl<'a> Guard<'a> {
             _ => {}
         }
         if name.word_is(0, "AS") {
-            return Err(self.blocked(line, "EXECUTE AS"));
+            return self.check_execute_as(line, &name.after(1));
         }
         self.check_proc(line, &name, "EXEC", false)
+    }
+
+    /// `EXECUTE AS`, whose next word is at `after`: `USER` or `LOGIN = N'<name>'` passes in a CLI
+    /// read-only run (decision 26(e)), so a DBA can ask what a principal may read; `IMPERSONATE`
+    /// is the boundary. Its context outlives the wrapper's rollback and the batch (measured on
+    /// SQL Server 2016 and 2025, command-categories.md §10 item 4), which the CLI's session ends
+    /// with, and which `sqlh mcp`'s reset isn't yet known to clear (§10 item 5).
+    fn check_execute_as(&self, line: u32, after: &Lexer<'a>) -> Result<(), Blocked> {
+        let principal = after
+            .word(0)
+            .and_then(|w| find_entry(&["USER", "LOGIN"], w));
+        let shaped = principal.is_some()
+            && after.kind(1) == Some(Kind::Punct('='))
+            && after.kind(2) == Some(Kind::Str);
+        let Some(principal) = principal.filter(|_| shaped) else {
+            return Err(Blocked::write_or(
+                line,
+                "EXECUTE AS is taken only as EXECUTE AS USER = N'<name>' or LOGIN = N'<name>'"
+                    .into(),
+                "Write it as EXECUTE AS USER = N'<name>'".into(),
+                self.as_written(),
+            ));
+        };
+        // `WITH NO REVERT` and `WITH COOKIE` keep the context past a plain `REVERT`.
+        if after.word_is(3, "WITH") {
+            return Err(Blocked::write_or(
+                line,
+                format!(
+                    "EXECUTE AS {principal} ... WITH keeps the impersonation past a plain REVERT"
+                ),
+                "Leave the WITH clause out, and end the statement with ; if a WITH statement \
+                 follows it"
+                    .into(),
+                self.as_written(),
+            ));
+        }
+        if self.reused_session {
+            return Err(session_state(line, "EXECUTE AS"));
+        }
+        Ok(())
     }
 
     /// Checks the (possibly multi-part) procedure name starting at `start` against the
@@ -2427,6 +2970,9 @@ impl<'a> Guard<'a> {
         let end = parts.rest();
         let last = last.filter(|t| matches!(t.kind, Kind::Word | Kind::Quoted));
         let name = last.map_or("", |t| t.name);
+        if in_list(MSDB_PROCS, name) {
+            return self.check_msdb_proc(line, start, what, name);
+        }
         if !in_list(PROCS, name) {
             let shown = self.name_at(start);
             if name.eq_ignore_ascii_case(FLUSH_PROC) {
@@ -2516,15 +3062,24 @@ impl<'a> Guard<'a> {
             } else {
                 end
             };
-            match self.passes_argument(&args, arg.param) {
+            match self.breaks(&args, &arg.rule) {
                 Some(false) => {}
-                Some(true) => {
+                Some(true) if arg.offers_write => {
                     return Err(Blocked::write_or(
                         line,
                         arg.reason.into(),
                         arg.instead.into(),
                         "",
                     ));
+                }
+                Some(true) => {
+                    return Err(Blocked {
+                        line,
+                        reason: arg.reason.into(),
+                        advice: arg.instead.into(),
+                        lifted_by_write: false,
+                        instead: Some(arg.instead.into()),
+                    });
                 }
                 None => {
                     return Err(too_complex(
@@ -2590,9 +3145,9 @@ impl<'a> Guard<'a> {
         }
     }
 
-    /// Whether a call's arguments pass `param`, named or as the second positional parameter,
-    /// or `None` if they have more than `MAX_ARG_PARENS` parentheses. `args_start` is the
-    /// position just past the procedure's name, one of `ARG_CHECKS`.
+    /// Whether a call's arguments break `rule` (`Some(true)`), or `None` if they have more than
+    /// `MAX_ARG_PARENS` parentheses. `args_start` is the position just past the procedure's name,
+    /// one of `ARG_CHECKS`.
     ///
     /// The scan ends at a `;` or a statement keyword outside parentheses, so the next call's
     /// own scan starts where this one stops. A scan can only read on to a later call (an
@@ -2600,13 +3155,30 @@ impl<'a> Guard<'a> {
     /// `k`-th call after it has read a parenthesis from each of those calls' arguments, the
     /// ones in between included. With at most `MAX_ARG_PARENS` of them in a scan, no token is
     /// read by more than that many scans, and the work stays linear.
-    fn passes_argument(&self, args_start: &Lexer<'a>, param: &str) -> Option<bool> {
+    fn breaks(&self, args_start: &Lexer<'a>, rule: &ArgRule) -> Option<bool> {
+        let (param, place) = match *rule {
+            ArgRule::Without { param, .. } => (param, 2),
+            ArgRule::Only { param, .. } => (param, 1),
+        };
+        // A value passes only as one token, so the answer comes as soon as a token can't be it:
+        // what the arguments say before the parenthesis limit still counts.
+        let fits = |value: &Token<'a>| match *rule {
+            ArgRule::Without { unless, .. } => unless.iter().any(|word| is_string(value, word)),
+            ArgRule::Only { value: literal, .. } => literal.is(value),
+        };
         let mut positional = 0;
+        let mut arguments = 0;
         let mut depth = 0usize;
         let mut parens = 0usize;
         let mut arg_start = true;
         // Just past a named argument's `=`, where its value comes.
         let mut after_equals = false;
+        // The argument the rule reads, while it is being read: how many tokens its value has; a
+        // named one's `=` is still to come while `skip_equals`.
+        let mut watching = false;
+        let mut skip_equals = false;
+        let mut tokens = 0usize;
+        let mut passed = false;
         let mut scan = args_start.clone();
         while let Some(t) = scan.next() {
             if matches!(t.kind, Kind::Punct('(' | ')')) {
@@ -2617,14 +3189,22 @@ impl<'a> Guard<'a> {
             }
             // Where a value goes, an unreserved word is the value (`sp_configure GET, 1`):
             // it ends no statement.
-            let value = (arg_start || after_equals) && in_list(UNRESERVED_STARTS, t.name);
+            let unreserved = (arg_start || after_equals) && in_list(UNRESERVED_STARTS, t.name);
             after_equals = depth == 0 && t.kind == Kind::Punct('=');
             match t.kind {
                 Kind::Punct(';') if depth == 0 => break,
-                Kind::Word if depth == 0 && !value && in_list(STATEMENT_START, t.name) => break,
+                Kind::Word if depth == 0 && !unreserved && in_list(STATEMENT_START, t.name) => {
+                    break;
+                }
                 Kind::Punct('(') => depth += 1,
                 Kind::Punct(')') => depth = depth.saturating_sub(1),
                 Kind::Punct(',') if depth == 0 => {
+                    if std::mem::take(&mut watching) {
+                        if tokens == 0 {
+                            return Some(true);
+                        }
+                        passed = true;
+                    }
                     arg_start = true;
                     continue;
                 }
@@ -2632,24 +3212,108 @@ impl<'a> Guard<'a> {
             }
             if arg_start {
                 arg_start = false;
-                let named = t.kind == Kind::Var && scan.kind(0) == Some(Kind::Punct('='));
-                // The server finds a parameter by its collation, under which an ignored or
-                // folded character (`@updateusage` with a joiner in it, a full-width letter)
-                // still names this one. Neither procedure has a parameter that needs one, so any
-                // other is the server's error 8145 and refusing it costs nothing.
-                if named && (t.name.eq_ignore_ascii_case(param) || !t.name.is_ascii()) {
+                arguments += 1;
+                if matches!(rule, ArgRule::Only { .. }) && arguments > 1 {
                     return Some(true);
                 }
-                if !named {
-                    positional += 1;
-                    if positional >= 2 {
-                        // The answer can't change now; the rest is not read.
-                        return Some(true);
-                    }
+                let named = t.kind == Kind::Var && scan.kind(0) == Some(Kind::Punct('='));
+                if named {
+                    // The server finds a parameter by its collation, under which an ignored or
+                    // folded character (`@updateusage` with a joiner in it, a full-width letter)
+                    // still names this one. None of these procedures has a parameter that needs
+                    // one, so any other is the server's error 8145, and reading it as `param`
+                    // costs nothing.
+                    watching = t.name.eq_ignore_ascii_case(param) || !t.name.is_ascii();
+                    skip_equals = true;
+                    tokens = 0;
+                    continue;
+                }
+                positional += 1;
+                watching = positional == place;
+                tokens = 0;
+                skip_equals = false;
+            }
+            if watching {
+                if std::mem::take(&mut skip_equals) {
+                    continue;
+                }
+                tokens += 1;
+                if tokens > 1 || !fits(&t) {
+                    return Some(true);
                 }
             }
         }
-        Some(false)
+        if watching {
+            if tokens == 0 {
+                return Some(true);
+            }
+            passed = true;
+        }
+        Some(match *rule {
+            ArgRule::Without { .. } => false,
+            ArgRule::Only { optional, .. } => !(passed || optional && arguments == 0),
+        })
+    }
+
+    /// The msdb rule (decision 26(a)): `name`, one of `MSDB_PROCS`, is taken only as
+    /// `msdb.dbo.<name>`, in lower case, as `check_proc` takes the system procedures (decision 62).
+    fn check_msdb_proc(
+        &self,
+        line: u32,
+        start: &Lexer<'a>,
+        what: &str,
+        name: &str,
+    ) -> Result<(), Blocked> {
+        let lower = name.to_ascii_lowercase();
+        let mut parts = [""; 3];
+        let mut count = 0usize;
+        let mut after_dot = true;
+        for t in Dotted::new(start) {
+            if t.kind == Kind::Punct('.') {
+                if after_dot {
+                    count += 1;
+                }
+                after_dot = true;
+            } else {
+                if let Some(slot) = parts.get_mut(count) {
+                    *slot = t.name;
+                }
+                count += 1;
+                after_dot = false;
+            }
+        }
+        let [database, schema, _] = parts;
+        if count != 3
+            || !database.eq_ignore_ascii_case("MSDB")
+            || !schema.eq_ignore_ascii_case("DBO")
+        {
+            return Err(Blocked::write_or(
+                line,
+                format!(
+                    "{what} {}: only msdb.dbo.{lower} is taken as the msdb procedure (it exists \
+                     only in msdb, and another database or schema can name a different one)",
+                    self.name_at(start)
+                ),
+                format!("Call it as msdb.dbo.{lower}"),
+                self.as_written(),
+            ));
+        }
+        if [database, schema, name]
+            .iter()
+            .any(|part| part.bytes().any(|b| b.is_ascii_uppercase()))
+        {
+            return Err(Blocked::write_or(
+                line,
+                format!(
+                    "{what} {}: only the lowercase spelling is taken as the msdb procedure (on \
+                     a case-sensitive server another case can name a different one)",
+                    self.name_at(start)
+                ),
+                format!("Write it as msdb.dbo.{lower}"),
+                self.as_written(),
+            ));
+        }
+        Ok(())
     }
 
     /// The dotted name starting at `at`, for messages: as written, but for what `shown` changes.
@@ -2820,7 +3484,9 @@ fn precedes_a_temp_table(before: &Token<'_>) -> bool {
         5 => &["TABLE"],
         6 => &["DELETE", "EXISTS", "INSERT", "UPDATE"],
         7 => &["PERCENT"],
-        10 => &["REFERENCES"],
+        // Both servers reserve STATISTICS (156 as an alias), so it is never a table's name with
+        // an alias after it.
+        10 => &["REFERENCES", "STATISTICS"],
         15 => &["IDENTITY_INSERT"],
         _ => return false,
     };
@@ -3501,7 +4167,7 @@ mod tests {
         blocked("EXEC ('DELETE FROM t')");
         blocked("EXEC @proc");
         blocked("EXEC sp_executesql N'SELECT 1'");
-        blocked("EXECUTE AS USER = 'dbo'");
+        blocked("EXECUTE AS CALLER");
         blocked("EXEC sp_spaceused @updateusage = 'true'");
         blocked("EXEC xp_cmdshell 'dir'");
     }
@@ -4045,8 +4711,6 @@ mod tests {
         }
         for sql in [
             "MERGE dbo.T USING s ON 1 = 0 WHEN NOT MATCHED THEN INSERT VALUES (1);",
-            "MERGE #t USING s ON 1 = 0 WHEN NOT MATCHED THEN INSERT VALUES (1);",
-            "MERGE INTO dbo.T USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
             "MERGE TOP (1) dbo.T USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
             // The name is quoted, or is no reserved word: each parses as the statement.
             "MERGE [JOIN] USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
@@ -4325,7 +4989,7 @@ mod tests {
             ),
             (
                 "EXEC sp_spaceused N'dbo.T', N'true'",
-                format!("Leave @updateusage out to only read sizes; {denied}"),
+                format!("Leave @updateusage out, or pass 'false', to only read sizes; {denied}"),
             ),
             ("SELEC 1", format!("Fix it if it's a typo; {denied}")),
             (
@@ -4454,7 +5118,6 @@ mod tests {
                 "EXEC @p",
                 "EXEC of a procedure named by a variable would write",
             ),
-            ("EXECUTE AS USER = 'x'", "EXECUTE AS would write"),
         ] {
             assert_eq!(blocked(sql).reason, reason, "{sql}");
         }
@@ -4563,9 +5226,7 @@ mod tests {
         for (sql, command) in [
             ("DBCC FREEPROCCACHE", "FREEPROCCACHE"),
             ("DBCC WRITEPAGE (N'Sales', 1, 100, 0, 1, 0x00)", "WRITEPAGE"),
-            ("DBCC SQLPERF(LOGSPACE)", "SQLPERF"),
             ("DBCC CHECKDB WITH ESTIMATEONLY", "CHECKDB"),
-            ("DBCC MEMORYSTATUS", "MEMORYSTATUS"),
         ] {
             assert_eq!(
                 worded(sql),
@@ -4616,17 +5277,17 @@ mod tests {
                 "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 4",
                 "ALTER DATABASE SCOPED CONFIGURATION",
             ),
+            // E8 and E9 name a temp table, which decision 26(a) allows; on a table they name it.
             (
-                "E8",
-                "CREATE STATISTICS s ON #work (c)",
-                "CREATE STATISTICS",
+                "",
+                "CREATE STATISTICS s ON dbo.Orders (c)",
+                "CREATE STATISTICS dbo.Orders",
             ),
-            ("E9", "ALTER INDEX ALL ON #work REBUILD", "ALTER INDEX"),
             (
                 "E25",
                 "ALTER INDEX IX_Orders_CustomerId ON dbo.Orders REBUILD WITH (ONLINE = ON \
                  (WAIT_AT_LOW_PRIORITY (MAX_DURATION = 1 MINUTES, ABORT_AFTER_WAIT = BLOCKERS)))",
-                "ALTER INDEX",
+                "ALTER INDEX dbo.Orders",
             ),
             (
                 "F10",
@@ -4652,7 +5313,7 @@ mod tests {
             (
                 "J12",
                 "ALTER INDEX IX_Orders_CustomerId ON dbo.Orders REORGANIZE",
-                "ALTER INDEX",
+                "ALTER INDEX dbo.Orders",
             ),
             (
                 "J34",
@@ -4751,7 +5412,7 @@ mod tests {
             ),
             (
                 "CREATE UNIQUE STATISTICS s ON t (c)",
-                "CREATE STATISTICS would write",
+                "CREATE STATISTICS t would write",
             ),
             ("CREATE INDEX a.b ON #t (c)", "CREATE INDEX would write"),
             ("CREATE UNIQUE CLUSTERED", "CREATE would write"),
@@ -4780,7 +5441,10 @@ mod tests {
                 "CREATE INDEX ix ON dbo.T (a)",
                 "CREATE INDEX dbo.T would write",
             ),
-            ("UPDATE STATISTICS dbo.T", "UPDATE STATISTICS would write"),
+            (
+                "UPDATE STATISTICS dbo.T",
+                "UPDATE STATISTICS dbo.T would write",
+            ),
         ] {
             assert_eq!(blocked(sql).reason, reason, "{sql}");
         }
@@ -4793,7 +5457,11 @@ mod tests {
         allowed("ALTER TABLE @t ADD x int");
         allowed("CREATE TABLE #t (x int)");
         allowed("CREATE UNIQUE CLUSTERED INDEX ix ON #t (x)");
-        assert_eq!(blocked("SELECT 1\nALTER\nINDEX ix ON #t REBUILD").line, 2);
+        allowed("ALTER\nINDEX ix ON #t REBUILD");
+        assert_eq!(
+            blocked("SELECT 1\nALTER\nINDEX ix ON dbo.t REBUILD").line,
+            2
+        );
 
         for (i, statement) in DDL_STATEMENTS.iter().enumerate() {
             assert_eq!(*statement, statement.to_ascii_uppercase());
@@ -5480,6 +6148,921 @@ mod tests {
 
     fn state_reason(what: &str) -> String {
         format!("{what} leaves session state sqlh mcp's reset isn't known to clear")
+    }
+
+    /// The refusal of `sql` in a CLI read-only run and in `sqlh mcp`, which slice 3's reads
+    /// share but for `EXECUTE AS`.
+    fn blocked_in_both(sql: &str) -> Blocked {
+        let mcp = check(sql, MCP).expect_err(&format!("should be blocked in sqlh mcp: {sql}"));
+        let cli = blocked(sql);
+        assert_eq!((&mcp.reason, mcp.line), (&cli.reason, cli.line), "{sql}");
+        cli
+    }
+
+    fn allowed_in_both(sql: &str) {
+        allowed(sql);
+        assert_eq!(
+            check(sql, MCP),
+            Ok(()),
+            "should be allowed in sqlh mcp: {sql}"
+        );
+    }
+
+    // Decision 26(a), command-categories.md §6.1: procedures that only read, with no argument
+    // that decides it, in every spelling `check_proc` takes; live check 4 ran each in the wrapper.
+    #[test]
+    fn round_two_procedures_are_reads() {
+        for proc in [
+            "sp_helplogins",
+            "sp_helpsrvrole",
+            "sp_helpsrvrolemember",
+            "sp_helpntgroup",
+            "sp_srvrolepermission",
+            "sp_dbfixedrolepermission",
+            "sp_linkedservers",
+            "sp_helplinkedsrvlogin",
+            "sp_helpserver",
+        ] {
+            allowed_in_both(&format!("EXEC {proc}"));
+            allowed_in_both(&format!("EXEC sys.{proc}"));
+            allowed_in_both(proc);
+        }
+        allowed_in_both("EXEC sp_helplogins N'sa'");
+        allowed_in_both("EXEC sp_helpsrvrolemember N'sysadmin'");
+        allowed_in_both("EXEC sp_helplinkedsrvlogin N'lnk'");
+    }
+
+    // Decision 26(a1): the one-shot form, in sqlh mcp too; a repeat interval never ends.
+    #[test]
+    fn sp_server_diagnostics_runs_only_once() {
+        for sql in [
+            "EXEC sp_server_diagnostics",
+            "EXEC sp_server_diagnostics 0",
+            "EXEC sp_server_diagnostics @repeat_interval = 0",
+            "EXEC sp_server_diagnostics @REPEAT_INTERVAL=0;",
+            "EXEC sys.sp_server_diagnostics 0\nSELECT 1",
+            "sp_server_diagnostics",
+            "sp_server_diagnostics 0",
+            "EXEC @rc = sp_server_diagnostics 0",
+            "CREATE TABLE #d (t datetime, c sysname, s int, d nvarchar(60), x xml);\n\
+             INSERT INTO #d EXEC sp_server_diagnostics;",
+        ] {
+            allowed_in_both(sql);
+        }
+        const REASON: &str = "sp_server_diagnostics reports once only with a repeat interval \
+                              of 0: from 5 s up it reports again and again and never ends";
+        const INSTEAD: &str = "Leave @repeat_interval out, or pass 0, for one report";
+        for sql in [
+            "EXEC sp_server_diagnostics 5",
+            "EXEC sp_server_diagnostics @repeat_interval = 5",
+            "EXEC sp_server_diagnostics @repeat_interval = @n",
+            "EXEC sp_server_diagnostics @n",
+            "EXEC sp_server_diagnostics 00",
+            "EXEC sp_server_diagnostics -0",
+            "EXEC sp_server_diagnostics (0)",
+            "EXEC sp_server_diagnostics 0.0",
+            "EXEC sp_server_diagnostics '0'",
+            "EXEC sp_server_diagnostics DEFAULT",
+            "EXEC sp_server_diagnostics NULL",
+            "EXEC sp_server_diagnostics 0 OUTPUT",
+            "EXEC sp_server_diagnostics 0, 0",
+            "EXEC sp_server_diagnostics @other = 0",
+            "EXEC sp_server_diagnostics @repeat_interval =",
+            // A parameter name the server may fold to `@repeat_interval` is read as it.
+            "EXEC sp_server_diagnostics @repeat_\u{200C}interval = 5",
+            "sp_server_diagnostics 5",
+            "EXEC sp_server_diagnostics;1 5",
+        ] {
+            let b = blocked_in_both(sql);
+            assert_eq!(
+                (b.reason.as_str(), b.advice.as_str(), b.lifted_by_write),
+                (REASON, INSTEAD, false),
+                "{sql}"
+            );
+            assert_eq!(b.advice_for(Some(&WritesOff::Mcp)), INSTEAD, "{sql}");
+        }
+        // A folded name with 0 is the one-shot call whichever parameter it names.
+        allowed("EXEC sp_server_diagnostics @r\u{E9}peat_interval = 0");
+    }
+
+    // Decision 26(a): the arguments that make these write.
+    #[test]
+    fn round_two_argument_checks_allow_only_the_reads() {
+        for sql in [
+            "EXEC sp_autostats N'dbo.t'",
+            "EXEC sp_autostats @tblname = N'dbo.t'",
+            "EXEC sp_autostats @tblname = N'dbo.t', @indname = N'ix'",
+            "EXEC sp_autostats N'dbo.t', @indname = N'ix'",
+            "EXEC sp_spaceused N'dbo.t', 'false'",
+            "EXEC sp_spaceused N'dbo.t', N'FALSE'",
+            "EXEC sp_spaceused @objname = N'dbo.t', @updateusage = 'False'",
+            "EXEC sp_spaceused @updateusage = N'false'",
+            "EXEC sp_spaceused N'dbo.t', 'false', 'ALL'",
+            "EXEC sp_spaceused N'dbo.t', 'false', @oneresultset = 1",
+            "EXEC sp_change_users_login 'Report'",
+            "EXEC sp_change_users_login N'REPORT'",
+            "EXEC sp_change_users_login @Action = 'report'",
+            "EXEC sys.sp_change_users_login 'Report'; SELECT 1",
+        ] {
+            allowed_in_both(sql);
+        }
+        const AUTOSTATS: &str = "sp_autostats with @flagc (named, or as the second argument) \
+                                 turns automatic statistics updates on or off";
+        const SPACEUSED: &str = "sp_spaceused with @updateusage other than 'false' (named, or as \
+                                 the second argument) runs DBCC UPDATEUSAGE, which writes";
+        const USERS: &str = "sp_change_users_login with anything but 'Report' alone changes \
+                             which login a user maps to";
+        for (sql, reason) in [
+            ("EXEC sp_autostats N'dbo.t', 'OFF'", AUTOSTATS),
+            ("EXEC sp_autostats N'dbo.t', @flagc = 'ON'", AUTOSTATS),
+            ("EXEC sp_autostats N'dbo.t', NULL, N'ix'", AUTOSTATS),
+            ("EXEC sp_spaceused N'dbo.t', 'true'", SPACEUSED),
+            ("EXEC sp_spaceused N'dbo.t', NULL", SPACEUSED),
+            ("EXEC sp_spaceused N'dbo.t', @u", SPACEUSED),
+            ("EXEC sp_spaceused N'dbo.t', 'false ' ", SPACEUSED),
+            ("EXEC sp_spaceused N'dbo.t', 'fal' + 'se'", SPACEUSED),
+            ("EXEC sp_spaceused N'dbo.t', \"false\"", SPACEUSED),
+            ("EXEC sp_spaceused @updateusage = 'true'", SPACEUSED),
+            ("EXEC sp_change_users_login", USERS),
+            ("EXEC sp_change_users_login 'Auto_Fix', N'u'", USERS),
+            ("EXEC sp_change_users_login 'Update_One', N'u', N'l'", USERS),
+            ("EXEC sp_change_users_login 'Report', N'u'", USERS),
+            (
+                "EXEC sp_change_users_login @Action = 'Report', @UserNamePattern = N'u'",
+                USERS,
+            ),
+            ("EXEC sp_change_users_login @UserNamePattern = N'u'", USERS),
+            ("EXEC sp_change_users_login @a", USERS),
+            ("EXEC sp_change_users_login Report", USERS),
+        ] {
+            let b = blocked_in_both(sql);
+            assert_eq!(b.reason, reason, "{sql}");
+            assert!(b.lifted_by_write, "{sql}");
+        }
+    }
+
+    // The msdb rule (decision 26(a)): exactly `msdb.dbo.`, in lower case.
+    #[test]
+    fn agent_and_mail_procedures_are_read_only_as_msdb_dbo() {
+        for proc in MSDB_PROCS {
+            let lower = proc.to_ascii_lowercase();
+            allowed_in_both(&format!("EXEC msdb.dbo.{lower}"));
+            allowed_in_both(&format!("EXEC [msdb].[dbo].[{lower}]"));
+            allowed_in_both(&format!("msdb.dbo.{lower}"));
+            for (sql, reason) in [
+                (
+                    format!("EXEC {lower}"),
+                    format!(
+                        "EXEC {lower}: only msdb.dbo.{lower} is taken as the msdb procedure (it \
+                         exists only in msdb, and another database or schema can name a \
+                         different one)"
+                    ),
+                ),
+                (
+                    format!("EXEC dbo.{lower}"),
+                    format!(
+                        "EXEC dbo.{lower}: only msdb.dbo.{lower} is taken as the msdb procedure \
+                         (it exists only in msdb, and another database or schema can name a \
+                         different one)"
+                    ),
+                ),
+                (
+                    format!("EXEC msdb..{lower}"),
+                    format!(
+                        "EXEC msdb..{lower}: only msdb.dbo.{lower} is taken as the msdb \
+                         procedure (it exists only in msdb, and another database or schema can \
+                         name a different one)"
+                    ),
+                ),
+                (
+                    format!("EXEC msdb.sys.{lower}"),
+                    format!(
+                        "EXEC msdb.sys.{lower}: only msdb.dbo.{lower} is taken as the msdb \
+                         procedure (it exists only in msdb, and another database or schema can \
+                         name a different one)"
+                    ),
+                ),
+                (
+                    format!("EXEC lnk.msdb.dbo.{lower}"),
+                    format!(
+                        "EXEC lnk.msdb.dbo.{lower}: only msdb.dbo.{lower} is taken as the msdb \
+                         procedure (it exists only in msdb, and another database or schema can \
+                         name a different one)"
+                    ),
+                ),
+                (
+                    format!("EXEC MSDB.dbo.{lower}"),
+                    format!(
+                        "EXEC MSDB.dbo.{lower}: only the lowercase spelling is taken as the \
+                         msdb procedure (on a case-sensitive server another case can name a \
+                         different one)"
+                    ),
+                ),
+                (
+                    format!("EXEC msdb.DBO.{lower}"),
+                    format!(
+                        "EXEC msdb.DBO.{lower}: only the lowercase spelling is taken as the \
+                         msdb procedure (on a case-sensitive server another case can name a \
+                         different one)"
+                    ),
+                ),
+                (
+                    format!("EXEC msdb.dbo.{proc}"),
+                    format!(
+                        "EXEC msdb.dbo.{proc}: only the lowercase spelling is taken as the \
+                         msdb procedure (on a case-sensitive server another case can name a \
+                         different one)"
+                    ),
+                ),
+            ] {
+                let b = blocked_in_both(&sql);
+                assert_eq!(b.reason, reason, "{sql}");
+                assert!(b.lifted_by_write, "{sql}");
+            }
+        }
+        // The other procedures of msdb stay unknown: a job's start or a mail's send.
+        for sql in [
+            "EXEC msdb.dbo.sp_start_job N'j'",
+            "EXEC msdb.dbo.sp_send_dbmail @body = N'x'",
+            "EXEC msdb.dbo.sp_help_jobs",
+        ] {
+            assert!(
+                blocked_in_both(sql)
+                    .reason
+                    .contains("isn't on sqlh's list of read-only procedures"),
+                "{sql}"
+            );
+        }
+    }
+
+    // Decision 26(a) and (c): DBCC commands that read in one form, and MEMORYSTATUS.
+    #[test]
+    fn round_two_dbcc_commands_read_in_their_literal_form() {
+        for sql in [
+            "DBCC MEMORYSTATUS",
+            "DBCC SQLPERF(LOGSPACE)",
+            "DBCC SQLPERF (logspace)",
+            "DBCC SQLPERF('LOGSPACE')",
+            "DBCC SQLPERF(N'LogSpace') WITH NO_INFOMSGS",
+            "DBCC SQLPERF(LOGSPACE);\nSELECT 1",
+            "DBCC SQLPERF(LOGSPACE) SELECT 1",
+            "DBCC CHECKIDENT ('dbo.t', NORESEED)",
+            "DBCC CHECKIDENT (N'#t', noreseed) WITH NO_INFOMSGS",
+            "DBCC CHECKIDENT (dbo.t, NORESEED)",
+            "DBCC CHECKIDENT ([dbo].[t], NORESEED);",
+            "DBCC CHECKIDENT (#t, NORESEED)",
+            "DBCC CHECKCONSTRAINTS (N'dbo.t')",
+            "DBCC CHECKCONSTRAINTS ('ck_t') WITH ALL_CONSTRAINTS",
+            "DBCC CHECKCONSTRAINTS ([dbo].[t]) WITH ALL_ERRORMSGS, NO_INFOMSGS",
+            "DBCC CHECKCONSTRAINTS (t)",
+        ] {
+            allowed_in_both(sql);
+        }
+        const SQLPERF: &str = "DBCC SQLPERF is taken only as LOGSPACE: with a statistics name \
+                               and CLEAR it resets server statistics";
+        const CHECKIDENT: &str = "DBCC CHECKIDENT without NORESEED can reseed the table's identity";
+        const CHECKCONSTRAINTS: &str = "DBCC CHECKCONSTRAINTS without a table or constraint \
+                                        checks every constraint of every table in the database";
+        for (sql, reason, form) in [
+            (
+                "DBCC SQLPERF(\"sys.dm_os_wait_stats\", CLEAR)",
+                SQLPERF,
+                "DBCC SQLPERF(LOGSPACE)",
+            ),
+            (
+                "DBCC SQLPERF(LOGSPACE, CLEAR)",
+                SQLPERF,
+                "DBCC SQLPERF(LOGSPACE)",
+            ),
+            ("DBCC SQLPERF(UMSSTATS)", SQLPERF, "DBCC SQLPERF(LOGSPACE)"),
+            // An empty quoted name names nothing; `""` is a string under QUOTED_IDENTIFIER OFF.
+            (
+                "DBCC CHECKCONSTRAINTS ([])",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS (\"\")",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS (dbo.[ ])",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            // R92: a backslash at a line's end joins the string's lines, leaving it blank.
+            (
+                "DBCC CHECKCONSTRAINTS (\" \\\r\n\")",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKIDENT (\"\\\n\", NORESEED)",
+                CHECKIDENT,
+                "DBCC CHECKIDENT (N'<table>', NORESEED)",
+            ),
+            ("DBCC SQLPERF LOGSPACE", SQLPERF, "DBCC SQLPERF(LOGSPACE)"),
+            ("DBCC SQLPERF(@x)", SQLPERF, "DBCC SQLPERF(LOGSPACE)"),
+            (
+                "DBCC SQLPERF('LOGSPACE ')",
+                SQLPERF,
+                "DBCC SQLPERF(LOGSPACE)",
+            ),
+            (
+                "DBCC SQLPERF(LOGSP\u{200C}ACE)",
+                SQLPERF,
+                "DBCC SQLPERF(LOGSPACE)",
+            ),
+            (
+                "DBCC SQLPERF(LOGSPACE) WITH TABLERESULTS",
+                SQLPERF,
+                "DBCC SQLPERF(LOGSPACE)",
+            ),
+            (
+                "DBCC SQLPERF(LOGSPACE) WITH NO_INFOMSGS, TABLERESULTS",
+                SQLPERF,
+                "DBCC SQLPERF(LOGSPACE)",
+            ),
+            ("DBCC SQLPERF", SQLPERF, "DBCC SQLPERF(LOGSPACE)"),
+            (
+                "DBCC CHECKIDENT ('dbo.t')",
+                CHECKIDENT,
+                "DBCC CHECKIDENT (N'<table>', NORESEED)",
+            ),
+            (
+                "DBCC CHECKIDENT ('dbo.t', RESEED)",
+                CHECKIDENT,
+                "DBCC CHECKIDENT (N'<table>', NORESEED)",
+            ),
+            (
+                "DBCC CHECKIDENT ('dbo.t', RESEED, 10)",
+                CHECKIDENT,
+                "DBCC CHECKIDENT (N'<table>', NORESEED)",
+            ),
+            (
+                "DBCC CHECKIDENT ('dbo.t', NORESEED, 10)",
+                CHECKIDENT,
+                "DBCC CHECKIDENT (N'<table>', NORESEED)",
+            ),
+            (
+                "DBCC CHECKIDENT (@t, NORESEED)",
+                CHECKIDENT,
+                "DBCC CHECKIDENT (N'<table>', NORESEED)",
+            ),
+            (
+                "DBCC CHECKIDENT ('', NORESEED)",
+                CHECKIDENT,
+                "DBCC CHECKIDENT (N'<table>', NORESEED)",
+            ),
+            (
+                "DBCC CHECKIDENT ('dbo.t', 'NORESEED')",
+                CHECKIDENT,
+                "DBCC CHECKIDENT (N'<table>', NORESEED)",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS WITH ALL_CONSTRAINTS",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS ('')",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS (N'  ')",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS (NULL)",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS (@t)",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS (1234)",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+            (
+                "DBCC CHECKCONSTRAINTS (N'a', N'b')",
+                CHECKCONSTRAINTS,
+                "DBCC CHECKCONSTRAINTS (N'<table or constraint>')",
+            ),
+        ] {
+            let b = blocked_in_both(sql);
+            assert_eq!(
+                (b.reason.as_str(), b.instead.as_deref()),
+                (
+                    reason,
+                    Some(format!("Write it as {form} to only read").as_str())
+                ),
+                "{sql}"
+            );
+            assert_eq!(
+                b.advice,
+                format!(
+                    "Write it as {form} to only read, or rerun with --allow-write to run it as written"
+                ),
+                "{sql}"
+            );
+        }
+    }
+
+    // Decision 106: the header reads of a local backup, inside the wrapper.
+    #[test]
+    fn restore_reads_a_local_backups_header_only() {
+        for sql in [
+            r"RESTORE HEADERONLY FROM DISK = N'C:\Backup\Sales.bak'",
+            r"RESTORE FILELISTONLY FROM DISK = N'C:\Backup\Sales.bak'",
+            r"RESTORE LABELONLY FROM DISK = N'C:\Backup\Sales.bak'",
+            r"restore headeronly from disk = 'D:/b/s.bak' with file = 2",
+            r"RESTORE HEADERONLY FROM DISK = N'C:\a.bak', DISK = N'C:\b.bak' WITH FILE = 1;",
+            r"RESTORE FILELISTONLY FROM DISK = N'Sales.bak'; SELECT 1",
+            "RESTORE FILELISTONLY FROM DISK = N'C:\\b\\s.bak'\nSELECT 1",
+            r"RESTORE HEADERONLY FROM DISK = N'\Backup\s.bak'",
+            r"RESTORE HEADERONLY FROM DISK = N'C:\\host\s.bak'",
+            r"RESTORE HEADERONLY FROM DISK = N'C:\x''s.bak'",
+        ] {
+            allowed_in_both(sql);
+        }
+        const FORM: &str = "Leave the other options out, or rerun with --allow-write to run it \
+                            as written";
+        const ELSEWHERE: &str = "Copy the backup to a disk on the server and name that path, or \
+                                 rerun with --allow-write to run it as written";
+        // A share or a URL, named by its place, never shown: a URL can carry a signed token (R84).
+        for (sql, read, disk) in [
+            (
+                r"RESTORE HEADERONLY FROM DISK = N'\\host\share\s.bak'",
+                "HEADERONLY",
+                1,
+            ),
+            (
+                r"RESTORE FILELISTONLY FROM DISK = N'//host/share/s.bak'",
+                "FILELISTONLY",
+                1,
+            ),
+            (
+                r"RESTORE LABELONLY FROM DISK = N'  /\host\s.bak'",
+                "LABELONLY",
+                1,
+            ),
+            (
+                "RESTORE HEADERONLY FROM DISK = \
+                 'https://acct.blob.core.windows.net/c/s.bak?sv=1&sig=SECRET_MARKER'",
+                "HEADERONLY",
+                1,
+            ),
+            // A backslash at a line's end joins the lines: this is `\\host`.
+            (
+                "RESTORE HEADERONLY FROM DISK = N'\\\\\r\n\\host\\s.bak'",
+                "HEADERONLY",
+                1,
+            ),
+            (
+                "RESTORE HEADERONLY FROM DISK = N'\u{3000}\\\\host\\s.bak'",
+                "HEADERONLY",
+                1,
+            ),
+        ] {
+            let b = blocked_in_both(sql);
+            let reason = format!(
+                "RESTORE {read}'s DISK {disk} names a path on another host, which the server \
+                 would open"
+            );
+            assert_eq!(
+                (b.reason.as_str(), b.advice.as_str()),
+                (reason.as_str(), ELSEWHERE),
+                "{sql}"
+            );
+            assert!(!b.reason.contains("SECRET_MARKER"));
+        }
+        // R93: a namespace path can be local, so its refusal doesn't call it another host's.
+        for (sql, disk) in [
+            (r"RESTORE HEADERONLY FROM DISK = N'\\?\C:\Backup\s.bak'", 1),
+            (
+                r"RESTORE HEADERONLY FROM DISK = N'C:\a.bak', DISK = N'\\?\UNC\h\s.bak'",
+                2,
+            ),
+            (r"RESTORE HEADERONLY FROM DISK = N'\??\UNC\h\s.bak'", 1),
+            (r"RESTORE HEADERONLY FROM DISK = N'\\.\NUL'", 1),
+            (r"RESTORE HEADERONLY FROM DISK = N' //?/C:/s.bak'", 1),
+            (r"RESTORE HEADERONLY FROM DISK = N'/??/C:\s.bak'", 1),
+            (r"RESTORE HEADERONLY FROM DISK = N'\\?'", 1),
+        ] {
+            let b = blocked_in_both(sql);
+            let reason = format!(
+                r"RESTORE HEADERONLY's DISK {disk} starts with a Windows namespace prefix (\\?\, \\.\ or \??\), which can lead to a share or a device as well as a file"
+            );
+            assert_eq!(
+                (b.reason.as_str(), b.advice.as_str()),
+                (
+                    reason.as_str(),
+                    r"Name the file by its drive path, as D:\Backup\<file>.bak, or rerun with --allow-write to run it as written"
+                ),
+                "{sql}"
+            );
+        }
+        // R85: a Windows device is no backup file, whatever its extension or case.
+        for (sql, device) in [
+            (r"RESTORE HEADERONLY FROM DISK = N'NUL'", "NUL"),
+            (
+                r"RESTORE HEADERONLY FROM DISK = N'C:\Backup\nul.bak'",
+                "nul",
+            ),
+            (r"RESTORE HEADERONLY FROM DISK = N'C:Con . bak'", "Con"),
+            (r"RESTORE HEADERONLY FROM DISK = N'D:/x/COM1.bak'", "COM1"),
+            (r"RESTORE HEADERONLY FROM DISK = N'lpt9:'", "lpt9"),
+            (r"RESTORE HEADERONLY FROM DISK = N'AUX.'", "AUX"),
+            (
+                "RESTORE HEADERONLY FROM DISK = N'COM\u{b9}.bak'",
+                "COM\u{b9}",
+            ),
+            (r"RESTORE HEADERONLY FROM DISK = N'conout$'", "conout$"),
+        ] {
+            let b = blocked_in_both(sql);
+            assert_eq!(
+                (b.reason.as_str(), b.advice.as_str()),
+                (
+                    format!(
+                        "RESTORE HEADERONLY's DISK 1 names the Windows device {device}, not a file"
+                    )
+                    .as_str(),
+                    "Name a backup file on a disk of the server, or rerun with --allow-write to \
+                     run it as written"
+                ),
+                "{sql}"
+            );
+        }
+        for sql in [
+            r"RESTORE HEADERONLY FROM DISK = N'C:\Backup\nulls.bak'",
+            r"RESTORE HEADERONLY FROM DISK = N'C:\NUL\s.bak'",
+            r"RESTORE HEADERONLY FROM DISK = N'COM10.bak'",
+            r"RESTORE HEADERONLY FROM DISK = N'console.bak'",
+        ] {
+            allowed_in_both(sql);
+        }
+        // Slice 3's internal review: without the `N`, best fit turns `＼` into `\` and `：／` into
+        // `:/` on both servers, so a path beyond ASCII is taken only with it.
+        allowed_in_both("RESTORE HEADERONLY FROM DISK = N'D:\\Bäckup\\＼＼s.bak'");
+        for (sql, disk) in [
+            ("RESTORE HEADERONLY FROM DISK = '＼＼host＼share＼s.bak'", 1),
+            ("RESTORE HEADERONLY FROM DISK = 'http：／／host/s.bak'", 1),
+            ("RESTORE HEADERONLY FROM DISK = '¥¥host¥s.bak'", 1),
+            (
+                "RESTORE HEADERONLY FROM DISK = N'C:\\a.bak', DISK = 'D:\\Bäckup\\s.bak'",
+                2,
+            ),
+        ] {
+            let b = blocked_in_both(sql);
+            let reason = format!(
+                "RESTORE HEADERONLY's DISK {disk} is a path without N, which is converted to the \
+                 database's code page first, where characters beyond ASCII can become \\ or /"
+            );
+            assert_eq!(
+                (b.reason.as_str(), b.advice.as_str()),
+                (
+                    reason.as_str(),
+                    "Write the path as N'<path>', or rerun with --allow-write to run it as \
+                     written"
+                ),
+                "{sql}"
+            );
+        }
+        for (sql, reason, advice) in [
+            (
+                r"RESTORE HEADERONLY FROM URL = N'https://a/c/s.bak'",
+                "RESTORE HEADERONLY is taken only as RESTORE HEADERONLY FROM DISK = N'<path>' \
+                 [WITH FILE = <number>]",
+                FORM,
+            ),
+            (
+                r"RESTORE HEADERONLY FROM DISK = @path",
+                "RESTORE HEADERONLY is taken only as RESTORE HEADERONLY FROM DISK = N'<path>' \
+                 [WITH FILE = <number>]",
+                FORM,
+            ),
+            (
+                r"RESTORE HEADERONLY FROM DISK = N'C:\s.bak' WITH FILE = 1, PASSWORD = 'x'",
+                "RESTORE HEADERONLY is taken only as RESTORE HEADERONLY FROM DISK = N'<path>' \
+                 [WITH FILE = <number>]",
+                FORM,
+            ),
+            (
+                r"RESTORE HEADERONLY FROM DISK = N'C:\s.bak' WITH FILE = @n",
+                "RESTORE HEADERONLY is taken only as RESTORE HEADERONLY FROM DISK = N'<path>' \
+                 [WITH FILE = <number>]",
+                FORM,
+            ),
+            (
+                r"RESTORE HEADERONLY FROM DISK = N'C:\s.bak' WITH MEDIANAME = N'm'",
+                "RESTORE HEADERONLY is taken only as RESTORE HEADERONLY FROM DISK = N'<path>' \
+                 [WITH FILE = <number>]",
+                FORM,
+            ),
+            (
+                r"RESTORE HEADERONLY FROM TAPE = N'\\.\tape0'",
+                "RESTORE HEADERONLY is taken only as RESTORE HEADERONLY FROM DISK = N'<path>' \
+                 [WITH FILE = <number>]",
+                FORM,
+            ),
+            (
+                r"RESTORE HEADERONLY FROM DISK = N'C:\s.bak', TAPE = N'x'",
+                "RESTORE HEADERONLY is taken only as RESTORE HEADERONLY FROM DISK = N'<path>' \
+                 [WITH FILE = <number>]",
+                FORM,
+            ),
+            (
+                r"RESTORE HEADERONLY FROM DISK = N'C:\s.bak' WITH FILE = 1 WITH x AS (SELECT 1 AS a) SELECT a FROM x",
+                "RESTORE HEADERONLY is taken only as RESTORE HEADERONLY FROM DISK = N'<path>' \
+                 [WITH FILE = <number>]",
+                FORM,
+            ),
+            (
+                r"RESTORE VERIFYONLY FROM DISK = N'C:\s.bak'",
+                "RESTORE VERIFYONLY reads every page of the backup",
+                "Read its header with RESTORE HEADERONLY instead, or rerun with --allow-write to \
+                 run it as written",
+            ),
+            (
+                r"RESTORE DATABASE Sales FROM DISK = N'C:\s.bak' WITH REPLACE",
+                "RESTORE is not allowed in read-only mode (if it is a column name, write it as \
+                 [RESTORE])",
+                WRITE_ADVICE,
+            ),
+            (
+                r"RESTORE LOG Sales FROM DISK = N'C:\s.trn'",
+                "RESTORE is not allowed in read-only mode (if it is a column name, write it as \
+                 [RESTORE])",
+                WRITE_ADVICE,
+            ),
+        ] {
+            let b = blocked_in_both(sql);
+            assert_eq!(
+                (b.reason.as_str(), b.advice.as_str()),
+                (reason, advice),
+                "{sql}"
+            );
+        }
+        for (path, local) in [
+            (r"C:\Backup\s.bak", true),
+            (r"C:/Backup/s.bak", true),
+            (r"\Backup\s.bak", true),
+            ("s.bak", true),
+            ("", true),
+            (r"C:\\host\s.bak", true),
+            (r"\\host\share", false),
+            ("//host/share", false),
+            (r"/\host", false),
+            (r"\/host", false),
+            (r"\\?\C:\s.bak", false),
+            (r"\\.\pipe\x", false),
+            (r"\??\UNC\host\s", false),
+            (r"/??/C:\s", false),
+            (" \t\\\\host", false),
+            ("\u{3000}\\\\host", false),
+            ("\u{0}\\\\host", false),
+            ("https://host/s", false),
+            ("C:\\a://b", false),
+        ] {
+            assert_eq!(is_local_path(path), local, "{path:?}");
+        }
+        for (path, namespace) in [
+            (r"\\?\C:\s.bak", true),
+            (r"\\.\pipe\x", true),
+            (r"\??\UNC\host\s", true),
+            (r"/??/C:\s", true),
+            (r"/\?/C:\s", true),
+            (" \t\\\\?\\C:", true),
+            (r"\\host\share", false),
+            // R97: Windows makes the namespace's root of these.
+            (r"\\?", true),
+            ("//.", true),
+            (r"\\?x", false),
+            (r"\??", false),
+            (r"\?\C:\s", false),
+            (r"C:\?\s", false),
+            ("", false),
+        ] {
+            assert_eq!(in_namespace(path), namespace, "{path:?}");
+        }
+    }
+
+    // Decision 26(a)'s scratch additions: statistics, indexes and MERGE on a temp table.
+    #[test]
+    fn temp_table_statistics_indexes_and_merge_are_scratch() {
+        for sql in [
+            "UPDATE STATISTICS #t",
+            "UPDATE STATISTICS #t WITH FULLSCAN",
+            "UPDATE STATISTICS #t (s) WITH SAMPLE 50 PERCENT",
+            "CREATE STATISTICS s ON #t (c)",
+            "CREATE STATISTICS s ON #t (c) WITH FULLSCAN, NORECOMPUTE",
+            "ALTER INDEX ALL ON #t REBUILD",
+            "ALTER INDEX ix ON #t REORGANIZE",
+            "ALTER INDEX [ix] ON #t REBUILD WITH (FILLFACTOR = 80)",
+            "MERGE INTO #t AS t USING (VALUES (1)) AS s (i) ON t.i = s.i \
+             WHEN MATCHED THEN UPDATE SET i = 2 \
+             WHEN NOT MATCHED THEN INSERT (i) VALUES (s.i) \
+             WHEN NOT MATCHED BY SOURCE THEN DELETE;",
+            "MERGE INTO @t USING dbo.s ON 1 = 0 WHEN NOT MATCHED THEN INSERT DEFAULT VALUES;",
+            "MERGE INTO #t USING dbo.s ON 1 = 0 WHEN MATCHED THEN DELETE OUTPUT deleted.* INTO #log;",
+            "WITH s AS (SELECT 1 AS i) MERGE INTO #t USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
+        ] {
+            allowed_in_both(sql);
+        }
+        for (sql, reason) in [
+            (
+                "UPDATE STATISTICS dbo.T",
+                "UPDATE STATISTICS dbo.T would write",
+            ),
+            (
+                "UPDATE STATISTICS T WITH ROWCOUNT = 1",
+                "UPDATE STATISTICS T would write",
+            ),
+            (
+                "UPDATE STATISTICS ##t",
+                "UPDATE STATISTICS ##t would write to a global temp table, which other sessions \
+                 share",
+            ),
+            (
+                "UPDATE STATISTICS #t.dbo",
+                "UPDATE STATISTICS #t.dbo would write",
+            ),
+            (
+                "UPDATE STATISTICS tempdb..#t",
+                "UPDATE STATISTICS tempdb..#t isn't read as a temp table: only the bare name is",
+            ),
+            (
+                "CREATE STATISTICS s ON dbo.T (c)",
+                "CREATE STATISTICS dbo.T would write",
+            ),
+            (
+                "ALTER INDEX ix ON dbo.T REBUILD",
+                "ALTER INDEX dbo.T would write",
+            ),
+            ("ALTER INDEX ALL ON T DISABLE", "ALTER INDEX T would write"),
+            (
+                "ALTER INDEX ix ON ##t REBUILD",
+                "ALTER INDEX ##t would write to a global temp table, which other sessions share",
+            ),
+            (
+                "MERGE INTO dbo.T USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
+                "MERGE INTO dbo.T would write",
+            ),
+            (
+                "MERGE INTO ##t USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
+                "MERGE INTO ##t would write to a global temp table, which other sessions share",
+            ),
+            (
+                "MERGE #t USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
+                "MERGE #t is read as a write to a temp table only after INTO",
+            ),
+            (
+                "MERGE TOP (1) INTO #t USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
+                "MERGE is not allowed in read-only mode (if it is a column name, write it as [MERGE])",
+            ),
+            // Its output goes elsewhere only into scratch.
+            (
+                "MERGE INTO #t USING s ON 1 = 0 WHEN MATCHED THEN DELETE OUTPUT deleted.* INTO dbo.log;",
+                "INTO dbo.log would write",
+            ),
+            // A `THEN` of a CASE is no MERGE action.
+            (
+                "SELECT CASE WHEN 1 = 1 THEN 1 END\nUPDATE dbo.T SET c = 1",
+                "UPDATE dbo.T would write",
+            ),
+            // No scratch table even after INTO, so the word's own refusal.
+            (
+                "MERGE ##t USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
+                "MERGE is not allowed in read-only mode (if it is a column name, write it as [MERGE])",
+            ),
+            (
+                "MERGE #t.x USING s ON 1 = 0 WHEN MATCHED THEN DELETE;",
+                "MERGE is not allowed in read-only mode (if it is a column name, write it as [MERGE])",
+            ),
+            // MERGE isn't in UNRESERVED_STARTS, so as an argument it ends the argument check's
+            // scan, and the main loop refuses it.
+            (
+                "EXEC sp_autostats N'T', MERGE",
+                "MERGE is not allowed in read-only mode (if it is a column name, write it as [MERGE])",
+            ),
+            // DISABLE stays a blocked word on a temp table too.
+            (
+                "ALTER INDEX ix ON #t DISABLE",
+                "DISABLE is not allowed in read-only mode (if it is a column name, write it as \
+                 [DISABLE])",
+            ),
+        ] {
+            assert_eq!(blocked_in_both(sql).reason, reason, "{sql}");
+        }
+        // A write right after THEN is read as a MERGE action, which the servers take only in a
+        // MERGE: anywhere else it is their syntax error (a reserved word in an expression), so
+        // nothing of its batch runs.
+        allowed_in_both("SELECT CASE WHEN 1 = 1 THEN DELETE FROM dbo.T END");
+        // The alias rule still sees an alias named like a temp table (decision 61).
+        assert!(
+            blocked("MERGE INTO #t USING dbo.s AS #u ON 1 = 0 WHEN MATCHED THEN DELETE; DELETE #u")
+                .reason
+                .contains("isn't a temp table but an alias")
+        );
+    }
+
+    // Decision 26(e): impersonation for a read in the CLI; sqlh mcp until its reset test.
+    #[test]
+    fn execute_as_a_user_or_login_reads_in_the_cli_only() {
+        for sql in [
+            "EXECUTE AS USER = N'reader'; SELECT * FROM fn_my_permissions(NULL, 'DATABASE'); REVERT;",
+            "EXECUTE AS LOGIN = 'reader'\nSELECT 1\nREVERT",
+            "EXEC AS USER = N'reader'",
+            "execute as user = N'reader' select 1",
+        ] {
+            allowed(sql);
+            let b = check(sql, MCP).expect_err(sql);
+            assert_eq!(
+                (b.reason, b.advice, b.lifted_by_write),
+                (state_reason("EXECUTE AS"), STATE_ADVICE.to_owned(), false),
+                "{sql}"
+            );
+        }
+        const FORM: &str = "EXECUTE AS is taken only as EXECUTE AS USER = N'<name>' or LOGIN = \
+                            N'<name>'";
+        for (sql, reason) in [
+            ("EXECUTE AS CALLER", FORM),
+            ("EXECUTE AS OWNER", FORM),
+            ("EXECUTE AS SELF", FORM),
+            ("EXECUTE AS USER = @u", FORM),
+            ("EXECUTE AS USER N'u'", FORM),
+            ("EXECUTE AS USE\u{200C}R = N'u'", FORM),
+            (
+                "EXECUTE AS USER = N'u' WITH NO REVERT",
+                "EXECUTE AS USER ... WITH keeps the impersonation past a plain REVERT",
+            ),
+            (
+                "DECLARE @c varbinary(8000); EXECUTE AS LOGIN = N'l' WITH COOKIE INTO @c",
+                "EXECUTE AS LOGIN ... WITH keeps the impersonation past a plain REVERT",
+            ),
+            // A common table expression's WITH needs the `;` the advice asks for.
+            (
+                "EXECUTE AS USER = N'u'\nWITH c AS (SELECT 1 AS a) SELECT a FROM c",
+                "EXECUTE AS USER ... WITH keeps the impersonation past a plain REVERT",
+            ),
+        ] {
+            assert_eq!(blocked_in_both(sql).reason, reason, "{sql}");
+        }
+    }
+
+    // Decision 26(d) as amended by 106: the read `runs_alone` takes, written with other SQL, is
+    // sent to run alone; any other KILL keeps the blocked word's refusal.
+    #[test]
+    fn kill_with_statusonly_among_other_sql_is_sent_to_run_alone() {
+        const ALONE: &str = "KILL ... WITH STATUSONLY runs only by itself, once: a \
+                             transaction refuses it (error 6115), and other SQL, a repeat or a \
+                             compile-only check needs one";
+        for sql in [
+            "KILL 53 WITH STATUSONLY; SELECT 1",
+            "SELECT 1; kill 53 with statusonly",
+            "KILL /* the blocker */ 53\nWITH STATUSONLY;;",
+        ] {
+            assert_eq!(blocked_in_both(sql).reason, ALONE, "{sql}");
+            assert_eq!(
+                blocked(sql).advice,
+                "Run it alone and once, with no other statement or batch, or rerun with \
+                 --allow-write to run it as written",
+                "{sql}"
+            );
+        }
+        // Alone, but under --check (the run never takes it as alone then): the same reason,
+        // with the advice --check gives.
+        let under_check = Policy {
+            compile_only: true,
+            ..READ_ONLY
+        };
+        let checked = check("KILL 53 WITH STATUSONLY", under_check).expect_err("--check");
+        assert_eq!(checked.reason, ALONE);
+        for sql in [
+            "KILL 53",
+            "KILL @spid WITH STATUSONLY",
+            "KILL 53 WITH STATUS",
+            "KILL STATS JOB 12",
+        ] {
+            assert!(
+                blocked_in_both(sql)
+                    .reason
+                    .starts_with("KILL is not allowed in read-only mode"),
+                "{sql}"
+            );
+        }
     }
 
     #[test]
@@ -6828,15 +8411,31 @@ mod tests {
         assert_eq!(keyword(&longest, &mut buf), longest.to_ascii_uppercase());
         // One byte more than a keyword can have: no arm of the classifier takes "".
         assert_eq!(keyword(&"a".repeat(KEYWORD_MAX + 1), &mut buf), "");
-        for list in [BLOCKED, PROCS, DBCC_READ, STATEMENT_START] {
+        for list in [BLOCKED, PROCS, MSDB_PROCS, DBCC_READ, STATEMENT_START] {
             for entry in list {
                 assert_eq!(*entry, entry.to_ascii_uppercase(), "lists are upper case");
             }
         }
+        for entry in MSDB_PROCS {
+            assert!(!PROCS.contains(entry), "{entry} is in both lists");
+        }
         // An argument check applies only to a procedure the allowlist admits.
         for arg in ARG_CHECKS {
             assert!(PROCS.contains(&arg.name), "{} isn't in PROCS", arg.name);
-            assert_eq!(arg.param, arg.param.to_ascii_uppercase(), "{}", arg.param);
+            let (ArgRule::Without { param, .. } | ArgRule::Only { param, .. }) = arg.rule;
+            assert_eq!(param, param.to_ascii_uppercase(), "{param}");
+            if let ArgRule::Without { unless, .. } = arg.rule {
+                for value in unless {
+                    assert_eq!(*value, value.to_ascii_uppercase(), "{value}");
+                }
+            }
+            if let ArgRule::Only {
+                value: Literal::Str(value),
+                ..
+            } = arg.rule
+            {
+                assert_eq!(value, value.to_ascii_uppercase(), "{value}");
+            }
         }
         for entry in BLOCKED {
             assert!(
@@ -7181,13 +8780,26 @@ mod tests {
         // amended by R54); the keyword in any case.
         for proc in PROCS {
             let lower = proc.to_ascii_lowercase();
-            allowed(&format!("EXEC {lower}"));
-            allowed(&format!("exec sys.{lower}"));
-            allowed(&format!("EXEC [master].[dbo].[{lower}]"));
-            allowed(&format!("EXEC master.sys.{lower}"));
-            allowed(&format!("EXEC master..{lower}"));
+            // A procedure that runs only with an argument gets the one it takes.
+            let args = ARG_CHECKS
+                .iter()
+                .find(|arg| arg.name == *proc)
+                .and_then(|arg| match arg.rule {
+                    ArgRule::Only {
+                        value: Literal::Str(value),
+                        optional: false,
+                        ..
+                    } => Some(format!(" '{value}'")),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            allowed(&format!("EXEC {lower}{args}"));
+            allowed(&format!("exec sys.{lower}{args}"));
+            allowed(&format!("EXEC [master].[dbo].[{lower}]{args}"));
+            allowed(&format!("EXEC master.sys.{lower}{args}"));
+            allowed(&format!("EXEC master..{lower}{args}"));
             // An implicit call is the same word as the batch's first.
-            allowed(&lower);
+            allowed(&format!("{lower}{args}"));
             let other = alternating(proc);
             for (sql, shown) in [
                 (format!("EXEC {other}"), other.clone()),
@@ -7234,8 +8846,15 @@ mod tests {
             }
         }
         for command in DBCC_READ {
-            allowed(&format!("dbcc {}", command.to_ascii_lowercase()));
-            allowed(&format!("DbCc {}", alternating(command)));
+            // A command whose arguments decide gets the form that only reads.
+            let args = match *command {
+                "CHECKCONSTRAINTS" => " (N'dbo.t')",
+                "CHECKIDENT" => " (N'dbo.t', NORESEED)",
+                "SQLPERF" => " (LOGSPACE)",
+                _ => "",
+            };
+            allowed(&format!("dbcc {}{args}", command.to_ascii_lowercase()));
+            allowed(&format!("DbCc {}{args}", alternating(command)));
         }
         assert_eq!(
             blocked("dbcc freeproccache").reason,
@@ -7358,7 +8977,7 @@ mod tests {
             ("SELECT 1\nCREATE\nINDEX ix ON dbo.T (a)", 2),
             ("SELECT 1\nDELETE\nFROM\ndbo.T", 2),
             ("SELECT 1\nEXEC @p", 2),
-            ("SELECT 1\nEXECUTE AS USER = 'x'", 2),
+            ("SELECT 1\nEXECUTE AS USER = 'x' WITH NO REVERT", 2),
         ] {
             assert_eq!(blocked(sql).line, line, "{sql:?}");
         }
@@ -8178,7 +9797,14 @@ mod tests {
             ("SELECT 1; E\u{274}ABLE TRIGGER t", "ENABLE is not"),
             ("SELECT 1; RECEIVE\u{218} * FROM q", "RECEIVE is not"),
             ("SELECT 1; \u{280}ECEIVE * FROM q", "RECEIVE is not"),
-            ("SELECT 1; MERGE\u{218} #t USING s ON 1=1", "MERGE is not"),
+            (
+                "SELECT 1; MERGE\u{218} dbo.t USING s ON 1=1",
+                "MERGE is not",
+            ),
+            (
+                "SELECT 1; MERGE\u{218} #t USING s ON 1=1",
+                "MERGE #t is read",
+            ),
             (
                 "SELECT NEXT\u{200D} VALUE FOR s",
                 "NEXT VALUE FOR s advances",
