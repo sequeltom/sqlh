@@ -400,6 +400,75 @@ The owner's AppVeyor account runs the release's own signed exe, and the tests bu
     - **Not explained, kept open:** on the probe's first trial round (before the 5 rounds), one blocker, `sqlh --allow-write -t 60 -Q "BEGIN TRAN; UPDATE ...; WAITFOR DELAY '00:00:08'; ROLLBACK"` started by `Start-Process` with its output redirected to files, wrote nothing and hadn't exited 30 s after it started; the probe killed it. Its reader was blocked and then finished (6.9 s), so the blocker had taken its lock. It didn't recur in 18 later blocker runs (one trial round and the 5 rounds, with `--verbose` and the server's sessions captured on a hang). Whether sqlh stalled after its batch or the redirect held its output is unknown; one occurrence, recorded rather than dropped (AGENTS.md: a flake is a finding to diagnose).
   - **Finding A, a readiness wait on the branch `fixes-0.2.1` (2026-11-28):** `Test-Instance` has a `ready` stage between the start and the connect: `Wait-Instance` asks SQL Browser on UDP 1434 of `127.0.0.1` for the instance (CLNT_UCAST_INST, [MC-SQLR]), reads its TCP port from the answer (`Get-BrowserTcpPort`: SVR_RESP, its length checked, the instance's own name, a port in range) and connects to that port, up to 60 times a second apart; an ask waits a second for Browser, and a refused loopback connect takes about two (measured), so the wait is bounded at about three minutes. A wait for the server, never a retry: once Browser reports the instance, the run goes on exactly as before, and an instance never reported fails its `ready` stage (`SQLR (ready): SQL Browser didn't report it ...`) and is stopped. `scripts/appveyor-live.tests.ps1` reads eight Browser answers (the instance, its name in another case, another instance, no `tcp`, an out-of-range port, not SVR_RESP, shorter than its length, nothing); runs the real ask against a fake Browser on a loopback port of its own (a runspace), checking the ask's bytes and the port found for an answer naming a listening port, one naming a refused port, and no answer; and drives the instance loop with an instance reported on its third ask and one never reported, checking the asks, the pauses (none after the last ask) and the order of events. It passes in Windows PowerShell 5.1 and 7; seven mutants (no wait, any instance's answer, no length check, a pause after the last ask, no TCP connect, no NUL, the wrong opcode) each fail it. Neither owner server answers Browser (default instances), so a real Browser's answer is first read by 0.2.1's certification. Like the script's other changes, it goes to the 0.2.1 external review (decision 52).
 
+### Release certification on GitHub Actions (proposed 2026-12-27; not decided, nothing built)
+
+Asked for by the owner as a written plan before any workflow changes. It would replace decision 75. Until the owner decides and one release has run on both, AppVeyor stays the certification.
+
+**Proposal.** GitHub's own Windows runners install SQL Server in each job and run the same signed exe and the same test binary against it, as part of the release run. AppVeyor runs beside it for one release, then goes.
+
+**Why.**
+- sqlh's live tests have never run on SQL Server 2017: AppVeyor has it only on Windows Server 2016, where the driver's TLS can't start (U12). GitHub's `windows-2022` runner is a host Microsoft supports 2017 on.
+- AppVeyor's SQL Servers are first releases (RTM). Users should be on patched builds, and Actions can test both. "Current update" below means the latest cumulative update with its latest security update (GDR).
+- No build started by hand from the owner's signed-in browser, and no ordering trap (AppVeyor takes the commit's newest successful release run, so it must wait for the tag's).
+- AppVeyor's read-only GitHub token (`SQLH_GITHUB_TOKEN`) is no longer needed, and its statuses no longer add a few minutes of waiting to each pull request.
+
+**What each covers.**
+
+| | AppVeyor today | Actions, proposed |
+|---|---|---|
+| SQL Server 2025 | RTM, Enterprise Developer | first release and current update, Standard Developer |
+| SQL Server 2022, 2019 | RTM | RTM and current update |
+| SQL Server 2017 | nothing: the connect fails (U12) | RTM and current update |
+| SQL Server 2016 | not used (SP1, below decision 49) | not used: Microsoft doesn't support it on either runner's Windows. The owner's `test2016` keeps covering SP3 |
+| Windows sqlh runs on | Server 2019; Server 2016 (process tests only, since the connect fails: U12) | Server 2022 and Server 2025 |
+| Named instance through SQL Browser | yes, every instance on port 1433 | yes, on a dynamic port, so Browser's answer matters |
+| Windows authentication | local SSPI, NTLM, sysadmin | the same |
+| Who starts it | the owner or an agent, by hand | the release run |
+
+**What would be lost.**
+- **Windows Server 2019 as sqlh's host.** This is the real loss: sqlh's supported floor is Windows 10 1809 / Server 2019 (the driver's TLS), AppVeyor is the only place it is tested, and GitHub no longer offers that image. Recommended: check it when the driver changes, on a throwaway Azure VM, rather than keep AppVeyor for it.
+- **Enterprise Developer 2025.** Small: the target is Standard, and decision 76 takes Standard Developer for it.
+- **A second provider.** Small: AppVeyor already takes the exe, the tests and their digests from GitHub.
+
+Neither covers, as now: Kerberos in a domain, a real network, an AG route, SmartScreen, Windows 11.
+
+**Design.**
+- **`.github/workflows/certify.yml`**, called by `release.yml` after `verify` (`workflow_call`). One job per SQL Server build, all at once, with `permissions: contents: read` alone: artifacts of the same run need no more, as `verify` shows. No secrets, no environment, no Azure token. Certifying an earlier release run by hand goes in a small workflow of its own (`workflow_dispatch` with a run id) that adds `actions: read`, since a called workflow can't have more than its caller grants, and it checks out that run's commit, so the tests' files match the binary.
+- **`scripts/certify.ps1`** does what `appveyor-live.ps1` does after its download: signature and publisher, `SHA256SUMS.txt`, `--version`, the process tests, then the instance. While both exist it dot-sources `appveyor-live.ps1` for `Wait-Instance` and `Test-Instance`, so AppVeyor's side doesn't change during the comparison. Dot-sourcing resets the caller's `$Instances` and skips the script's own setup, which `certify.ps1` must do itself: the repository as working directory, SQL Browser started (Setup may leave it disabled), the profiles folder, and the three `SQLH_TEST_*` variables.
+- **Our own install step, not the `tediousjs/setup-sqlserver` action (recommended).** The action (v4.1.5, MIT) is the evidence that SQL Server installs on these runners, but it installs only a default instance, which would drop the SQL Browser coverage; it doesn't check what it downloads against a pinned hash; and it would be third-party code next to the release. Ours is a table of version, URL and SHA-256 per file, Microsoft's Authenticode signature checked, then `setup.exe` for the engine alone, with TCP on and the runner's account as sysadmin.
+- **No `sa` password.** Install with Windows authentication only, then set the instance's `LoginMode` to mixed and stop it, so `Test-Instance`'s start picks it up: the live tests' own logins (`Reader`) should work and `sa` stays disabled. To be shown in the trial.
+- **Failures say which kind they are.** A failed download or install ran nothing of sqlh's, so that job may be rerun. A failed test is a finding to diagnose, never rerun until it passes (AGENTS.md).
+- **The draft waits for certification (recommended, once the comparison is done).** `publish` would need `certify`, so no draft exists for an exe that failed. GitHub can rerun the failed job and what depends on it, on the same signed exe, for 30 days.
+- **For the external review (R22):** the certify jobs run build output in the same workflow run whose artifacts `publish` later downloads, as `verify` already does. `sign` should hand `publish` the SHA-256 of all three files (the exe, the zip and `SHA256SUMS.txt`) as job outputs; `publish`, which would then need `sign`, should refuse a mismatch or an extra file.
+
+**The jobs (recommended, 8):** 2017 and 2025 on `windows-2022`, 2019 and 2022 on `windows-2025`, each as first release and as current update. 2025 isn't on `windows-2025` because its setup asked for a reboot there in all three of the action's jobs (exit 3010), and in none of three on `windows-2022`. 2019 RTM must stay: it found decision 102's defect. Updates are pinned, so a run can be repeated, and raised as a release-preparation step.
+
+**Cost.**
+- **Money:** none. Standard runners are free for public repositories, and the Free plan allows 20 jobs at once.
+- **Time:** the action's own CI (run 52021909132, 2026-12-26) installed SQL Server in 189 to 400 s on these images. With the process tests and about 2 minutes of live tests, about 10 minutes a job is an estimate, not a measurement; the jobs run together, on top of a release run that takes 14 to 16 minutes.
+- **Upkeep:** the table of URLs and hashes, raised with each release.
+
+**Risks.**
+- **Untried parts.** The action's CI installed one version at first release (2019), always as a default instance with mixed mode. First releases of 2017, 2022 and 2025, a named instance on a dynamic port, and the `LoginMode` step are first shown by the trial.
+- **Microsoft's download server.** The media is large (2022's is 1.23 GB, 2017's 1.61 GB) and downloaded by every job. On 2026-12-27, 27 of 28 small requests for these files from the owner's PC got `500 Domain Not Found`; later the same day 36 of 36 succeeded, and the action's jobs the day before downloaded every version. The cause isn't known. The trial measures it from the runners.
+- **Disk sectors.** Per the action's README, some `windows-2022` runners have a C: drive with 8 KB physical sectors, where SQL Server can't start. The install step must check and use D: then, as the action does. A setup that asks for a reboot (exit 3010) fails the job, since a runner can't restart.
+- **Changed media.** Microsoft can replace a file behind its URL: the 2017 to 2022 files are dated 2025. 2025's comes through Microsoft's small downloader instead, and still installed the first release's setup on 2026-12-26. A changed file fails its hash, and the job says so.
+- **Image changes.** GitHub updates its images weekly and retires them; `windows-2022` is the only x64 image Microsoft supports 2017 on.
+
+**Steps, each on the owner's word.**
+1. **Trial (S).** A branch with a temporary workflow that runs on a push to that branch, using release run 25's signed exe and tests (kept until 2027-01-26; only PLAN.md has changed since), so no release run and no change to a release workflow. It needs `actions: read`. It answers: do all 8 install, how long, does the `LoginMode` step work, do the 125 process and 94 live tests pass, and do downloads hold up over three runs. It needs a push.
+2. **Build (M).** `certify.yml`, `certify.ps1` with mocked tests in `check.ps1`, and the digests from `sign` to `publish`. External review before a release relies on it (decision 52, release workflows).
+3. **Side by side, one release.** Both on the dispatch and on the tag. AppVeyor still decides; `publish` doesn't wait yet. Every difference is explained.
+4. **Switch.** `publish` waits for `certify`. Move the shared functions and their mocked tests out of `appveyor-live.ps1` first, then remove it and `appveyor.yml`; update `check.ps1`'s step, AGENTS.md, the comments in `release.yml` and `tests/cli.rs`, and decision 75. The owner removes the AppVeyor project and revokes its GitHub token.
+
+**Stop if** the trial shows installs or downloads failing often enough to hold up releases, or a live test that can't pass on a runner for reasons that aren't sqlh's. Then AppVeyor stays, and only 2017 is worth adding on Actions.
+
+**Decisions to bring, one at a time:** (1) the trial; then, with its results, (2) replace decision 75; (3) our own install step or the action; (4) the 8 jobs; (5) whether the draft waits; (6) Windows Server 2019 as a host.
+
+**Sources (read 2026-12-27):** Microsoft's [SQL Server on Windows support table](https://learn.microsoft.com/en-us/troubleshoot/sql/general/sql-server-windows-8-later-versions) (2017: Server 2022 yes, 2025 no; 2016: neither; 2019, 2022 and 2025: both); GitHub's [runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners), [billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions) and [limits](https://docs.github.com/en/actions/reference/limits) pages; the [action](https://github.com/tediousjs/setup-sqlserver)'s source, README and CI log. That log shows 2016 and 2017 also installing on Server 2025, unsupported.
+
+**Checked (2026-12-27)** by a separate agent against the code, the docs and the action's log, before the owner saw it. It corrected the token permissions, the reboot requests on `windows-2025`, what dot-sourcing skips, the digests `publish` needs, and the evidence for the untried parts; all are in the text above.
+
 ### The exe's icon (owner, 2026-11-08)
 
 The owner asked for an icon. Built: `assets/sqlh.ico` (a navy tile, a white database cylinder, an amber `>_`; 16, 24, 32, 48 and 256 px, palette PNGs, 5,980 bytes), drawn by `scripts/make-icon.py` (Pillow, a dev tool; the build reads only the committed .ico), and written by `build.rs` as `RT_ICON`s and an `RT_GROUP_ICON` in the version resource's .res file, still without rc.exe or a crate (DESIGN.md §4). The exe grows 6,656 bytes, to 3,105,280 of 3,145,728 (40,448 left). `the_exe_carries_its_icon` reads each image back out of the exe against the .ico, byte for byte, and has Windows draw it at 16 and 256 px; with the group misnamed it fails. Explorer showing it on a clean workstation goes with §7's clean-workstation check. The design is a first draft for the owner to accept or redirect; it is a build input only, so it can change without touching the output contract.
