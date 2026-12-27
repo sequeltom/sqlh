@@ -3071,7 +3071,9 @@ fn wide_text_without_a_usable_bom_is_a_usage_error() {
 // open the pipe, refuse and exit before PowerShell waits for it, and `WaitForConnection` then
 // throws "The pipe is being closed" (ERROR_NO_DATA), which ended the script before its `exit`
 // (exit 0; CI on `main`, 2026-12-06, reproduced with a pause before the wait). So the wait is in
-// a `try`, as the write is: either way sqlh's own exit code and output decide.
+// a `try`, as the write is: either way sqlh's own exit code and output decide. `Process.Start`
+// keeps the handle it created cmd with; `Start-Process -PassThru` looks cmd up by its id, so one
+// that had already exited had no `ExitCode`, and the script exited 0 (CI on PR #37, 2026-12-19).
 #[cfg(windows)]
 #[test]
 fn a_mintty_terminal_gets_no_password_prompt() {
@@ -3081,9 +3083,10 @@ fn a_mintty_terminal_gets_no_password_prompt() {
     let pipe = format!("msys-{:016x}-pty0-from-master", std::process::id());
     let script = format!(
         "$server = [IO.Pipes.NamedPipeServerStream]::new('{pipe}', [IO.Pipes.PipeDirection]::Out); \
-         $p = Start-Process cmd.exe -ArgumentList '/d', '/c', '\"\"{exe}\" profiles add probe -S \
-         127.0.0.1,1 -U someone < \\\\.\\pipe\\{pipe} > \"{out}\" 2>&1\"' -NoNewWindow -PassThru; \
-         $h = $p.Handle; try {{ $server.WaitForConnection() }} catch {{ }}; \
+         $s = [Diagnostics.ProcessStartInfo]::new('cmd.exe', '/d /c \"\"{exe}\" profiles add probe \
+         -S 127.0.0.1,1 -U someone < \\\\.\\pipe\\{pipe} > \"{out}\" 2>&1\"'); \
+         $s.UseShellExecute = $false; $p = [Diagnostics.Process]::Start($s); \
+         try {{ $server.WaitForConnection() }} catch {{ }}; \
          try {{ $w = [IO.StreamWriter]::new($server); $w.AutoFlush = $true; \
          $w.Write(\"not-a-password-canary`r`n\") }} catch {{ }}; \
          if (-not $p.WaitForExit(60000)) {{ $p.Kill(); exit 99 }}; exit $p.ExitCode",
