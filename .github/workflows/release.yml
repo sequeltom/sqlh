@@ -5,16 +5,20 @@
 #   push a tag v<x.y.z>   a release build; the tag must match Cargo.toml's version
 #   run it by hand        a pre-release build, v<x.y.z>-dev.<run number>
 #
-# Four jobs, so that no code from the build (dependencies, build scripts, the exe itself) runs
-# where the signing identity or write access can be reached (R22):
+# Its jobs are apart so that no code from the build (dependencies, build scripts, the exe
+# itself) runs where the signing identity or write access can be reached (R22):
 #   build    read-only; builds and checks, runs the unsigned exe, uploads it with the notices,
 #            and uploads the tests' binary for AppVeyor's certification run (decision 75)
 #   sign     the only job that can request the Azure token; signs, verifies the signature and
 #            packages the exe as data, never running it
 #   verify   read-only; runs the signed exe and checks the sums
-#   publish  writes the draft release; no Azure access, and runs nothing it downloads
-# sign, verify and publish run only in the owner's repository for a tag or main. The owner is
-# checked by immutable id, so the gate survives an account rename.
+#   media    read-only; SQL Server's files into GitHub's cache for certify (sql-media.yml)
+#   certify  read-only; the signed exe and the tests against eight SQL Server builds
+#            (certify.yml, decisions 108 to 112)
+#   publish  writes the draft release; no Azure access, runs nothing it downloads, and takes
+#            only the files sign made, by the hashes sign handed over
+# All but build run only in the owner's repository for a tag or main. The owner is checked by
+# immutable id, so the gate survives an account rename.
 name: Release
 
 on:
@@ -138,6 +142,8 @@ jobs:
     # Signing is restricted to this repository's release environment and the owner-id gate
     # above. The environment limits eligible refs to main and version tags.
     environment: release
+    outputs:
+      digests: ${{ steps.package.outputs.digests }}
     permissions:
       contents: read
       id-token: write # the federated credential for Azure Artifact Signing
@@ -182,7 +188,10 @@ jobs:
         & $signtool.FullName verify /pa /v build/sqlh.exe
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+    # `digests` goes to publish through the run itself, not an artifact: the jobs between run
+    # the build's code, and an artifact could be replaced from one.
     - name: Package
+      id: package
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force dist | Out-Null
@@ -193,6 +202,10 @@ jobs:
           "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
         } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
         Get-Content dist/SHA256SUMS.txt
+        $digests = Get-ChildItem dist -File | ForEach-Object {
+          "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+        }
+        "digests=$($digests -join ';')" >> $env:GITHUB_OUTPUT
 
     - name: Upload signed
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -242,8 +255,28 @@ jobs:
           throw "the signed exe's properties say $($info.ProductVersion) ($numbers), not $env:SQLH_VERSION ($expected)"
         }
 
-  publish:
+  # Nothing waits for it: it needs only the pinned table, and has the length of the build to
+  # finish in. sign's condition, since nothing else is certified.
+  media:
+    if: github.repository_owner_id == '6507651' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sql-media.yml
+
+  # For one release AppVeyor still decides (decision 108). After it, `decides` becomes true and
+  # publish needs this job too (decision 112).
+  certify:
     needs: [build, verify]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/certify.yml
+    with:
+      version: ${{ needs.build.outputs.version }}
+      commit: ${{ github.sha }}
+      decides: false
+
+  publish:
+    needs: [build, sign, verify]
     runs-on: windows-latest
     permissions:
       contents: write # the draft release
@@ -257,6 +290,22 @@ jobs:
       with:
         name: sqlh-${{ env.SQLH_VERSION }}
         path: dist
+
+    # Exactly the files sign made: none changed, missing or added since.
+    - name: Check digests
+      shell: pwsh
+      env:
+        DIGESTS: ${{ needs.sign.outputs.digests }}
+      run: |
+        $expected = @($env:DIGESTS -split ';')
+        if ($expected.Count -ne 3) { throw "sign handed over $($expected.Count) digests, not 3: $env:DIGESTS" }
+        $dist = (Resolve-Path dist).Path
+        $found = @(Get-ChildItem $dist -Recurse -File -Force | ForEach-Object {
+          "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower())  $([IO.Path]::GetRelativePath($dist, $_.FullName))"
+        })
+        $differ = @(Compare-Object $expected $found -CaseSensitive)
+        if ($differ) { throw "not what sign made: $(($differ | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join '; ')" }
+        $found
 
     # A draft: nothing is public until the owner reviews and publishes it.
     - name: Draft release
