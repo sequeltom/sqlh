@@ -11,7 +11,11 @@
 
     1. Downloads the version's media, and its update for -Level current, from Microsoft. Each
        file must have the SHA-256 in the table, and each program Microsoft's signature, before
-       it runs. A failed download is tried three times; a file with another hash never again.
+       it runs. A failed download is tried five times over four minutes; a file with
+       another hash never again.
+       With -MediaFolder the files are kept there and used again, their hashes checked each
+       time, so a cache only has to carry the folder: a missing or wrong file in it is
+       downloaded. Both levels of a version share its media. -DownloadOnly stops here.
     2. Installs the engine alone, with TCP on, on a dynamic port, and the current account as
        sysadmin. Windows authentication only, so there is no sa password to choose or hide.
        SQL Server can't start on a drive whose physical sectors are over 4 KB, which some of
@@ -21,7 +25,8 @@
     5. Starts SQL Browser, which gives clients the instance's port.
 
     Any failure is an error, and so is a setup that asks for a restart (exit 3010): a runner
-    can't restart. Writes one object: Server, Instance and Build. Needs an elevated session.
+    can't restart. An install writes one object: Server, Instance and Build. It needs an
+    elevated session.
     Dot-sourced, it defines its functions and runs nothing (install-sqlserver.tests.ps1).
 
 .PARAMETER Version
@@ -36,11 +41,23 @@
 .PARAMETER MixedMode
     Allow SQL logins as well as Windows ones.
 
+.PARAMETER MediaFolder
+    Keep the downloads in this folder, as <version>\*, and use what it already has. Without
+    it they are removed afterward.
+
+.PARAMETER DownloadOnly
+    Fill -MediaFolder and install nothing. -Level current gets what both levels need.
+
 .PARAMETER WorkFolder
-    Where the downloads go, in a folder that is removed afterward: about 5 GB while it runs.
+    Where the unpacked media goes, in a folder that is removed afterward: about 5 GB while it
+    runs, downloads included.
 
 .EXAMPLE
     ./install-sqlserver.ps1 -Version 2022 -Level current -Instance SQL2022
+
+.EXAMPLE
+    ./install-sqlserver.ps1 -Version 2022 -Level current -MediaFolder sql -DownloadOnly
+    ./install-sqlserver.ps1 -Version 2022 -Level first -Instance SQL2022 -MediaFolder sql
 #>
 [CmdletBinding()]
 param(
@@ -48,6 +65,8 @@ param(
     [string]$Level,
     [string]$Instance,
     [switch]$MixedMode,
+    [string]$MediaFolder,
+    [switch]$DownloadOnly,
     [string]$WorkFolder = ($env:RUNNER_TEMP ? $env:RUNNER_TEMP : [IO.Path]::GetTempPath())
 )
 
@@ -103,30 +122,54 @@ function Write-Problem([string]$Message) {
     if ($env:GITHUB_ACTIONS) { Write-Host "::warning title=install-sqlserver::$Message" } else { Write-Warning $Message }
 }
 
-# Runs $Do, which returns an exit code, until it returns 0; three times at most.
+# Runs $Do, which returns an exit code, until it returns 0; five times at most. The waits grow
+# because Microsoft's server fails in bursts: three attempts 15 s apart all got a 500 on
+# 2026-12-28, and a minute later every request worked.
 function Invoke-Attempts([string]$What, [scriptblock]$Do) {
-    foreach ($try in 1..3) {
+    $waits = 15, 30, 60, 120
+    foreach ($try in 1..5) {
         $code = & $Do
         if ($code -eq 0) { return }
-        Write-Problem "${What}: attempt $try of 3 failed, exit $code"
-        if ($try -lt 3) { Start-Sleep -Seconds 15 }
+        Write-Problem "${What}: attempt $try of 5 failed, exit $code"
+        if ($try -lt 5) { Start-Sleep -Seconds $waits[$try - 1] }
     }
-    throw "${What}: three attempts failed, the last with exit $code"
+    throw "${What}: five attempts failed, the last with exit $code"
 }
 
-function Assert-Hash([string]$Path, [string]$Sha256) {
-    $name = Split-Path $Path -Leaf
-    if (-not (Test-Path -LiteralPath $Path)) { throw "$name wasn't downloaded" }
-    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+function Get-Sha256([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+
+# Moves a downloaded file to where it is kept once its hash is right, so the kept folder never
+# gets another file.
+function Move-Checked([string]$From, [string]$To, [string]$Sha256) {
+    $name = Split-Path $To -Leaf
+    if (-not (Test-Path -LiteralPath $From)) { throw "$name wasn't downloaded" }
+    $actual = Get-Sha256 $From
     if ($actual -cne $Sha256) {
         throw "$name isn't the file sqlserver-builds.psd1 names: its SHA-256 is $actual, expected $Sha256"
     }
-    Write-Host "$name matches its SHA-256"
+    Move-Item -LiteralPath $From -Destination $To -Force
+    Write-Host "$name downloaded, and matches its SHA-256"
 }
 
-function Get-File([string]$Url, [string]$Path, [string]$Sha256) {
-    Invoke-Attempts "downloading $(Split-Path $Path -Leaf)" { Save-Url $Url $Path }
-    Assert-Hash $Path $Sha256
+# Whether a file is already kept, with the right hash. A wrong one is only a bad copy, so it is
+# downloaded again rather than failing the install.
+function Test-Kept([string]$Path, [string]$Sha256) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $name = Split-Path $Path -Leaf
+    if ((Get-Sha256 $Path) -ceq $Sha256) {
+        Write-Host "$name was already here, and matches its SHA-256"
+        return $true
+    }
+    Write-Problem "the kept $name has another SHA-256: downloading it"
+    $false
+}
+
+function Get-File([string]$Url, [string]$Path, [string]$Sha256, [string]$Work) {
+    if (Test-Kept $Path $Sha256) { return }
+    $name = Split-Path $Path -Leaf
+    $part = Join-Path $Work "$name.part"
+    Invoke-Attempts "downloading $name" { Save-Url $Url $part }
+    Move-Checked $part $Path $Sha256
 }
 
 function Assert-Microsoft([string]$Path) {
@@ -140,17 +183,22 @@ function Assert-Microsoft([string]$Path) {
 # The version's media into $Folder: the path of the program that unpacks it.
 function Get-Media($Build, [string]$Folder, [string]$Work) {
     if ($Build.ContainsKey('Downloader')) {
-        $downloader = Join-Path $Work 'downloader.exe'
-        Get-File $Build.Downloader.Url $downloader $Build.Downloader.Sha256
-        Assert-Microsoft $downloader
-        Invoke-Attempts "Microsoft's downloader" {
-            Invoke-Program $downloader @('/Action=Download', "/MediaPath=`"$Folder`"", '/MediaType=CAB', '/Quiet', '/Language=en-US')
+        $missing = @($Build.Media.Keys | Where-Object { -not (Test-Kept (Join-Path $Folder $_) $Build.Media[$_]) })
+        if ($missing) {
+            $downloader = Join-Path $Work 'downloader.exe'
+            Get-File $Build.Downloader.Url $downloader $Build.Downloader.Sha256 $Work
+            Assert-Microsoft $downloader
+            $fetched = Join-Path $Work 'fetched'
+            New-Item -ItemType Directory -Force $fetched | Out-Null
+            Invoke-Attempts "Microsoft's downloader" {
+                Invoke-Program $downloader @('/Action=Download', "/MediaPath=`"$fetched`"", '/MediaType=CAB', '/Quiet', '/Language=en-US')
+            }
+            foreach ($name in $missing) { Move-Checked (Join-Path $fetched $name) (Join-Path $Folder $name) $Build.Media[$name] }
         }
-        foreach ($name in $Build.Media.Keys) { Assert-Hash (Join-Path $Folder $name) $Build.Media[$name] }
     }
     else {
         foreach ($name in $Build.Media.Keys) {
-            Get-File "$($Build.MediaFolder)/$name" (Join-Path $Folder $name) $Build.Media[$name]
+            Get-File "$($Build.MediaFolder)/$name" (Join-Path $Folder $name) $Build.Media[$name] $Work
         }
     }
     $name = @($Build.Media.Keys -like '*.exe')[0]
@@ -164,34 +212,45 @@ function Install-SqlServer {
         [Parameter(Mandatory)][hashtable]$Builds,
         [Parameter(Mandatory)][string]$Version,
         [Parameter(Mandatory)][ValidateSet('first', 'current')][string]$Level,
-        [Parameter(Mandatory)][string]$Instance,
+        [string]$Instance,
         [Parameter(Mandatory)][string]$WorkFolder,
-        [switch]$MixedMode
+        [string]$MediaFolder,
+        [switch]$MixedMode,
+        [switch]$DownloadOnly
     )
     if (-not $Builds.ContainsKey($Version)) {
         throw "no SQL Server $Version in sqlserver-builds.psd1, which has $(($Builds.Keys | Sort-Object) -join ', ')"
     }
+    if ($DownloadOnly) {
+        if (-not $MediaFolder) { throw '-DownloadOnly needs -MediaFolder, where the files are kept' }
+        if ($Instance -or $MixedMode) { throw '-DownloadOnly installs nothing: leave -Instance and -MixedMode out' }
+    }
     # SQL Server's own limit is 16 characters. The default instance has other service and
     # registry names, which nothing here has been run with.
-    if ($Instance -notmatch '\A[A-Za-z][A-Za-z0-9_]{0,15}\z' -or $Instance -in 'MSSQLSERVER', 'DEFAULT') {
+    elseif ($Instance -notmatch '\A[A-Za-z][A-Za-z0-9_]{0,15}\z' -or $Instance -in 'MSSQLSERVER', 'DEFAULT') {
         throw "'$Instance' isn't a name for a named instance: a letter, then up to 15 letters, digits or underscores"
     }
-    if (Get-InstanceKey $Instance) { throw "this machine already has an instance named $Instance" }
+    elseif (Get-InstanceKey $Instance) { throw "this machine already has an instance named $Instance" }
 
     $build = $Builds[$Version]
     $expected = if ($Level -eq 'current') { $build.Update.Build } else { $build.Build }
     $work = Join-Path $WorkFolder "install-sqlserver-$PID"
-    $media = Join-Path $work 'media'
+    # Resolved, since setup is given these paths and has a working folder of its own.
+    $kept = if ($MediaFolder) { Join-Path $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($MediaFolder) $Version } else { Join-Path $work 'kept' }
+    $media = Join-Path $kept 'media'
+    $updates = Join-Path $kept 'update'
     $unpacked = Join-Path $work 'setup'
-    $updates = Join-Path $work 'updates'
-    New-Item -ItemType Directory -Force $media, $unpacked, $updates | Out-Null
+    New-Item -ItemType Directory -Force $media, $updates, $unpacked | Out-Null
     try {
         $program = Get-Media $build $media $work
         if ($Level -eq 'current') {
             $update = Join-Path $updates ((Split-Path $build.Update.Url -Leaf) -replace '_[0-9a-f]{40}(?=\.exe$)', '')
-            Get-File $build.Update.Url $update $build.Update.Sha256
+            Get-File $build.Update.Url $update $build.Update.Sha256 $work
             Assert-Microsoft $update
+            # Setup takes any update it finds in the folder: an earlier table's must not stay.
+            Get-ChildItem -LiteralPath $updates | Where-Object FullName -ne $update | Remove-Item -Recurse -Force
         }
+        if ($DownloadOnly) { return }
 
         $code = Invoke-Program $program @('/qs', "/x:`"$unpacked`"")
         $setup = Join-Path $unpacked 'setup.exe'
@@ -247,4 +306,4 @@ function Install-SqlServer {
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 $builds = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'sqlserver-builds.psd1')
-Install-SqlServer -Builds $builds -Version $Version -Level $Level -Instance $Instance -WorkFolder $WorkFolder -MixedMode:$MixedMode
+Install-SqlServer -Builds $builds -Version $Version -Level $Level -Instance $Instance -WorkFolder $WorkFolder -MediaFolder $MediaFolder -MixedMode:$MixedMode -DownloadOnly:$DownloadOnly

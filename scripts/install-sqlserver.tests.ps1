@@ -60,6 +60,7 @@ $builds = @{
 # What a case changes; Run resets it.
 $fake = $null
 $events = $null
+$keep = $null
 function Reset {
     $script:events = [Collections.Generic.List[string]]::new()
     $script:fake = @{
@@ -80,7 +81,7 @@ function Save-Url([string]$Url, [string]$Path) {
 function Invoke-Program([string]$Path, [string[]]$Arguments) {
     $name = Split-Path $Path -Leaf
     # The work folder and the account differ by machine.
-    $line = "$Arguments".Replace($script:folder, '<work>') -replace "install-sqlserver-$PID", 'n' -replace '(?<=ACCOUNTS=")[^"]+', '<me>'
+    $line = "$Arguments".Replace("$script:keep", '<keep>').Replace($script:folder, '<work>') -replace "install-sqlserver-$PID", 'n' -replace '(?<=ACCOUNTS=")[^"]+', '<me>'
     $script:events.Add("run $name $line")
     if ($name -eq 'downloader.exe') {
         if ($script:fake.FailedDownloaderRuns -gt 0) { $script:fake.FailedDownloaderRuns--; return 5 }
@@ -117,16 +118,17 @@ function Restart-Service([string]$Name, [switch]$Force) { Service "restart $Name
 function Set-Service([string]$Name, [string]$StartupType) { Service "set $Name $StartupType" }
 
 $folder = Join-Path ([IO.Path]::GetTempPath()) "install-sqlserver-tests-$PID"
-New-Item -ItemType Directory -Force $folder | Out-Null
+$keep = "$folder-keep"
+New-Item -ItemType Directory -Force $folder, $keep | Out-Null
 
 # Runs one install after `$Change` has set its fakes: its result or `error: ...`, and its
 # events. Whatever happens, the work folder must be gone.
-function Run([string]$Version, [string]$Level, [scriptblock]$Change = {}, [string]$Instance = 'SQLX', [switch]$MixedMode) {
+function Run([string]$Version, [string]$Level, [scriptblock]$Change = {}, [string]$Instance = 'SQLX', [switch]$MixedMode, [string]$MediaFolder, [switch]$DownloadOnly) {
     Reset
     . $Change
     $result = try {
-        $o = Install-SqlServer -Builds $builds -Version $Version -Level $Level -Instance $Instance -WorkFolder $folder -MixedMode:$MixedMode 6>$null
-        "$($o.Instance) $($o.Build) $($o.Server -eq "$env:COMPUTERNAME\$Instance")"
+        $o = Install-SqlServer -Builds $builds -Version $Version -Level $Level -Instance $Instance -WorkFolder $folder -MediaFolder $MediaFolder -MixedMode:$MixedMode -DownloadOnly:$DownloadOnly 6>$null
+        if ($null -eq $o) { 'nothing' } else { "$($o.Instance) $($o.Build) $($o.Server -eq "$env:COMPUTERNAME\$Instance")" }
     }
     catch { "error: $($_.Exception.Message)" }
     if (Get-ChildItem $folder) { $wrong.Add("$Version ${Level}: files left in the work folder") }
@@ -143,27 +145,29 @@ try {
     Expect 'current, events' (Sorted) (@(
             'get M22.box', 'get M22.exe', 'signature M22.exe', "get u22_$sha1.exe", 'signature u22.exe'
             "run M22.exe /qs /x:`"$work\setup`"", 'signature setup.exe'
-            "run setup.exe $common /UPDATEENABLED=1 /UPDATESOURCE=`"$work\updates`"", 'start MSSQL$SQLX') + $browser)
+            "run setup.exe $common /UPDATEENABLED=1 /UPDATESOURCE=`"$work\kept\update`"", 'start MSSQL$SQLX') + $browser)
 
     Expect 'first, by the downloader, mixed' (Run '2025' 'first' { $fake.Build = '17.0.1.1' } -MixedMode) 'SQLX 17.0.1.1 True'
     Expect 'first, events' $events (@(
             'get get.exe', 'signature downloader.exe'
-            "run downloader.exe /Action=Download /MediaPath=`"$work\media`" /MediaType=CAB /Quiet /Language=en-US"
+            "run downloader.exe /Action=Download /MediaPath=`"$work\fetched`" /MediaType=CAB /Quiet /Language=en-US"
             'signature M25.exe', "run M25.exe /qs /x:`"$work\setup`"", 'signature setup.exe'
             "run setup.exe $common /UPDATEENABLED=0", 'mixed logins key:SQLX', 'restart MSSQL$SQLX') + $browser)
 
     Expect 'large sectors on C:' (Run '2022' 'current' { $fake.Sectors['C:'] = 8192 }) 'SQLX 16.0.2.2 True'
-    Expect 'large sectors, setup' @($events -like 'run setup.exe *') "run setup.exe $common /UPDATEENABLED=1 /UPDATESOURCE=`"$work\updates`" /INSTANCEDIR=D:\MSSQL /INSTALLSQLDATADIR=D:\MSSQL"
+    Expect 'large sectors, setup' @($events -like 'run setup.exe *') "run setup.exe $common /UPDATEENABLED=1 /UPDATESOURCE=`"$work\kept\update`" /INSTANCEDIR=D:\MSSQL /INSTALLSQLDATADIR=D:\MSSQL"
 
-    # Two failed attempts, then a good one, and three failures; for a file and the downloader.
+    # Two failed attempts, then a good one, and five failures; for a file and the downloader.
     Expect 'a download that fails twice' (Run '2022' 'current' { $fake.FailedDownloads = 2 }) 'SQLX 16.0.2.2 True'
-    Expect 'a download that fails twice, waits' @($events -like 'sleep *') @('sleep 15', 'sleep 15')
-    $r = Run '2025' 'first' { $fake.FailedDownloads = 3 }
-    Expect 'a download that fails' $r 'error: downloading downloader.exe: three attempts failed, the last with exit 22'
+    Expect 'a download that fails twice, waits' @($events -like 'sleep *') @('sleep 15', 'sleep 30')
+    $r = Run '2025' 'first' { $fake.FailedDownloads = 5 }
+    Expect 'a download that fails' $r 'error: downloading downloader.exe: five attempts failed, the last with exit 22'
     Expect 'a download that fails, events' $events @(
-        'get get.exe', 'warn downloading downloader.exe: attempt 1 of 3 failed, exit 22', 'sleep 15'
-        'get get.exe', 'warn downloading downloader.exe: attempt 2 of 3 failed, exit 22', 'sleep 15'
-        'get get.exe', 'warn downloading downloader.exe: attempt 3 of 3 failed, exit 22')
+        'get get.exe', 'warn downloading downloader.exe: attempt 1 of 5 failed, exit 22', 'sleep 15'
+        'get get.exe', 'warn downloading downloader.exe: attempt 2 of 5 failed, exit 22', 'sleep 30'
+        'get get.exe', 'warn downloading downloader.exe: attempt 3 of 5 failed, exit 22', 'sleep 60'
+        'get get.exe', 'warn downloading downloader.exe: attempt 4 of 5 failed, exit 22', 'sleep 120'
+        'get get.exe', 'warn downloading downloader.exe: attempt 5 of 5 failed, exit 22')
     Expect 'a downloader that fails once' (Run '2025' 'current' { $fake.Build = '17.0.2.2'; $fake.FailedDownloaderRuns = 1 }) 'SQLX 17.0.2.2 True'
 
     # A wrong file: an error naming both hashes, no second download, and never run.
@@ -194,22 +198,53 @@ try {
     Expect 'sectors too large everywhere' (Run '2022' 'current' { $fake.Sectors = @{ 'C:' = 8192; 'D:' = 8192 } }) 'error: SQL Server needs a drive with physical sectors of 4 KB or less; C: and D: have larger ones'
     Expect 'a service that does not start' (Run '2022' 'current' { $fake.StopsAt = 'start MSSQL$SQLX' }) 'error: no: start MSSQL$SQLX'
 
+    # One download for both levels, each file checked every time it is used.
+    $got = { @($events -like 'get *' | Sort-Object) }
+    Expect 'download only' (Run '2022' 'current' -Instance '' -MediaFolder $keep -DownloadOnly) 'nothing'
+    Expect 'download only, gets' (& $got) @('get M22.box', 'get M22.exe', "get u22_$sha1.exe")
+    Expect 'download only, runs nothing' @($events -match '^(run|start|restart|set) ') @()
+    Expect 'download only, keeps' @(Get-ChildItem $keep -Recurse -File | ForEach-Object { [IO.Path]::GetRelativePath($keep, $_.FullName) } | Sort-Object) @('2022\media\M22.box', '2022\media\M22.exe', '2022\update\u22.exe')
+    Expect 'first, from the kept files' (Run '2022' 'first' { $fake.Build = '16.0.1.1' } -MediaFolder $keep) 'SQLX 16.0.1.1 True'
+    Expect 'first, from the kept files, gets' (& $got) @()
+    Expect 'first ignores the kept update' @($events -like 'run setup.exe *') "run setup.exe $common /UPDATEENABLED=0"
+    # A folder given from here reaches setup whole.
+    Push-Location $folder
+    try { Expect 'current, from the kept files' (Run '2022' 'current' -MediaFolder "..\$(Split-Path $keep -Leaf)") 'SQLX 16.0.2.2 True' } finally { Pop-Location }
+    Expect 'current, from the kept files, gets' (& $got) @()
+    Expect 'current, from the kept files, setup' @($events -like 'run setup.exe *') "run setup.exe $common /UPDATEENABLED=1 /UPDATESOURCE=`"<keep>\2022\update`""
+    Expect 'kept programs are still checked' @($events -like 'signature *') @('signature M22.exe', 'signature u22.exe', 'signature setup.exe')
+    # A bad copy is replaced, an update of an earlier table goes, and a wrong download isn't kept.
+    [IO.File]::WriteAllText("$keep\2022\media\M22.box", 'damaged')
+    [IO.File]::WriteAllText("$keep\2022\update\u21.exe", 'an earlier update')
+    Expect 'a damaged copy' (Run '2022' 'current' -MediaFolder $keep) 'SQLX 16.0.2.2 True'
+    Expect 'a damaged copy, events' @($events -match '^(get|warn) ') @('warn the kept M22.box has another SHA-256: downloading it', 'get M22.box')
+    Expect 'an earlier update' @(Get-ChildItem "$keep\2022\update" | ForEach-Object Name) @('u22.exe')
+    Remove-Item "$keep\2022\media\M22.box"
+    [void](Run '2022' 'current' { $fake.Tampered = 'M22.box' } -MediaFolder $keep)
+    Expect 'a wrong download is not kept' (Test-Path "$keep\2022\media\M22.box") $false
+    Expect 'by the downloader, kept' (Run '2025' 'current' -Instance '' -MediaFolder $keep -DownloadOnly) 'nothing'
+    Expect 'by the downloader, from the kept files' (Run '2025' 'first' { $fake.Build = '17.0.1.1' } -MediaFolder $keep) 'SQLX 17.0.1.1 True'
+    Expect 'by the downloader, from the kept files, runs' @($events -match '^(get|run downloader)') @()
+
     # Refused before anything is downloaded.
+    Expect 'download only, nowhere' (Run '2022' 'current' -Instance '' -DownloadOnly) 'error: -DownloadOnly needs -MediaFolder, where the files are kept'
+    Expect 'download only, an instance' (Run '2022' 'current' -MediaFolder $keep -DownloadOnly) 'error: -DownloadOnly installs nothing: leave -Instance and -MixedMode out'
+    Expect 'download only, an instance, events' $events @()
     Expect 'an unknown version' (Run '2016' 'current') 'error: no SQL Server 2016 in sqlserver-builds.psd1, which has 2022, 2025'
     Expect 'an unknown version, events' $events @()
     Expect 'a taken name' (Run '2022' 'current' { $fake.Taken = @('SQLX') }) 'error: this machine already has an instance named SQLX'
     Expect 'a taken name, events' $events @()
-    foreach ($bad in 'MSSQLSERVER', 'Default', '2022', 'A B', 'A"B', "SQL`n", 'ABCDEFGHIJKLMNOPQ') {
+    foreach ($bad in '', 'MSSQLSERVER', 'Default', '2022', 'A B', 'A"B', "SQL`n", 'ABCDEFGHIJKLMNOPQ') {
         $r = Run '2022' 'current' -Instance $bad
         if ($r -notlike "error: *isn't a name for a named instance*" -or $events.Count) { $wrong.Add("the name '$bad': $r") }
     }
     Expect 'a level that is not one' ((Run '2022' 'latest') -like 'error: *first,current*') $true
 }
-finally { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
+finally { Remove-Item -LiteralPath $folder, $keep -Recurse -Force -ErrorAction SilentlyContinue }
 
 if ($wrong.Count) {
     Write-Host ($wrong -join "`n") -ForegroundColor Red
     exit 1
 }
-Write-Host 'install-sqlserver.ps1: files pinned and signed before they run, failed downloads tried again, setup and build checked, services started; the table of builds holds'
+Write-Host 'install-sqlserver.ps1: files pinned and signed before they run, failed downloads tried again, kept files used again, setup and build checked, services started; the table of builds holds'
 exit 0
