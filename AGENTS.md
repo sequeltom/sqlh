@@ -110,6 +110,10 @@ appveyor.yml, scripts/appveyor-live.ps1 (and .tests.ps1, its mocked instance loo
                  SQL Browser reads, run by check.ps1)  release certification on AppVeyor, started by hand:
                  the release run's signed exe and tests against AppVeyor's SQL Servers, Windows
                  auth, nothing compiled (decision 75; PLAN.md §4, AppVeyor)
+scripts/install-sqlserver.ps1, sqlserver-builds.psd1 (and .tests.ps1, mocked, run by check.ps1)
+                 installs a pinned SQL Server build on a throwaway machine, for certification on
+                 GitHub Actions (decisions 108-110; not used by a workflow yet). Keep sqlh out of
+                 it: it moves to its own repository when a second project needs it
 about.toml, about.hbs  cargo-about's accepted licences and the THIRD-PARTY-NOTICES.html template
 README.md        human-facing intro, build, quick start, safety note, a short list of agent features
 docs/agent-features.md   the full list of agent features, a running tally (decision 101)
