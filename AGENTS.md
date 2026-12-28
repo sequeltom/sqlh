@@ -125,6 +125,7 @@ docs/DESIGN.md   the spec;  docs/notes/  findings (M0 driver spike, connect late
                  experiment, memory, Windows shells, agent trials, the MCP reuse spike;
                  upstream-issues.md, the driver problems for the owner to raise upstream))
 docs/schema-commands.md   the schema commands' spec (built);  docs/mcp-mode.md   sqlh mcp's spec (built 2026-10-17)
+docs/azure-lab.md   the plan for special checks on Azure machines built from code (proposed 2026-12-28)
 docs/command-categories.md   Phase 6's design: command categories and their policies (decided 2026-10-23: PLAN.md §6, decisions 22–36)
 archive/         git-ignored, never pushed: archive/reviews/ holds the external code reviews
                  (findings F.., then R01 onward; PLAN.md and docs/history/plan-history.md record each one and its fix)
