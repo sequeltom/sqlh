@@ -9,7 +9,8 @@
       2. cargo fmt --check, then scripts/appveyor-live.tests.ps1,
          scripts/upstream-watch.tests.ps1, scripts/ci-changes.tests.ps1,
          scripts/install-sqlserver.tests.ps1 and scripts/certify.tests.ps1 (mocked; no
-         service or network touched)
+         service or network touched), and lab/lab.tests.ps1 (the same, and builds the Bicep
+         files where Bicep is installed; on GitHub it must be)
       3. cargo clippy --all-targets -- -D warnings, without and with --features timing
       4. cargo test (unit and process-level tests; no server needed)
       5. cargo build --release
@@ -125,6 +126,12 @@ Step 'SQL Server install (mocked)' {
 # nothing installed; in pwsh as certify.yml runs it.
 Step 'Certification (mocked)' {
     $out = pwsh -NoProfile -File scripts/certify.tests.ps1 2>&1
+    if ($LASTEXITCODE) { $out | Write-Host } else { $out | Select-Object -Last 1 | Write-Host }
+}
+# The Azure lab (docs/azure-lab.md): that a run takes its own machines down and no others, and
+# that the templates build. No Azure sign-in.
+Step 'Azure lab (mocked)' {
+    $out = pwsh -NoProfile -File lab/lab.tests.ps1 2>&1
     if ($LASTEXITCODE) { $out | Write-Host } else { $out | Select-Object -Last 1 | Write-Host }
 }
 Step 'cargo clippy' { cargo clippy --locked --all-targets -- -D warnings }

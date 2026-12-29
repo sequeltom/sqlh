@@ -121,6 +121,9 @@ scripts/install-sqlserver.ps1, sqlserver-builds.psd1 (and .tests.ps1, mocked, ru
                  installs a pinned SQL Server build on a throwaway machine, for certify.ps1
                  (decisions 108-110). Keep sqlh out of it: it moves to its own repository when a
                  second project needs it
+lab/             the Azure lab (docs/azure-lab.md): lab.ps1 (up, test, down, run), its Bicep files, guest/
+                 (what runs in a machine: Windows PowerShell 5.1, ASCII) and lab.tests.ps1 (mocked, run by
+                 check.ps1). `run` makes machines that cost money: only on the owner's word
 about.toml, about.hbs  cargo-about's accepted licences and the THIRD-PARTY-NOTICES.html template
 README.md        human-facing intro, build, quick start, safety note, a short list of agent features
 docs/agent-features.md   the full list of agent features, a running tally (decision 101)
@@ -132,7 +135,7 @@ docs/DESIGN.md   the spec;  docs/notes/  findings (M0 driver spike, connect late
                  experiment, memory, Windows shells, agent trials, the MCP reuse spike;
                  upstream-issues.md, the driver problems for the owner to raise upstream))
 docs/schema-commands.md   the schema commands' spec (built);  docs/mcp-mode.md   sqlh mcp's spec (built 2026-10-17)
-docs/azure-lab.md   the plan for special checks on Azure machines built from code (proposed 2026-12-28)
+docs/azure-lab.md   special checks on Azure machines built from code: the plan and what is built (2026-12-28)
 docs/command-categories.md   Phase 6's design: command categories and their policies (decided 2026-10-23: PLAN.md §6, decisions 22–36)
 archive/         git-ignored, never pushed: archive/reviews/ holds the external code reviews
                  (findings F.., then R01 onward; PLAN.md and docs/history/plan-history.md record each one and its fix)
