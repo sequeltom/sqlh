@@ -516,7 +516,14 @@ Checked with `scripts/check.ps1` and four deliberate breaks, all caught by the m
 - **Hashes (R100, R103, R106):** `build`'s hash of the tests and `sign`'s three are the ones all eight jobs printed and accepted, `publish` accepted the same three, and GitHub's own digests of the draft's three files equal them. The artifacts' digests agree between upload and every download too (tests 18108319783, signed files 18107913727).
 - **`media` beside the build:** all four finished in 76 to 223 s, more than nine minutes before `certify` started; all eight jobs restored their entry. The entries are on `main` now, where a tag's run can find them for as long as GitHub keeps them (7 days unused).
 - **Cache modes:** `write` for `media`, `read` for `certify`, `none` for `build`, `sign`, `verify` and `publish`.
-- **Still not shown:** a tag's run finding the dispatch's cache, `appveyor-live.ps1` as changed on AppVeyor, and a refusal in a real run, which only the mocked tests show.
+- **Still not shown:** a tag's run finding the dispatch's cache, and a refusal by the hash or identity checks in a real run, which only the mocked tests show.
+
+**The same run on AppVeyor (2026-12-28).** Build 172, on `42105b7`, started on the owner's word to try the changed `appveyor-live.ps1` there and rehearse step 3's comparison. One build, its three job logs read whole:
+
+- **Same files:** every job names release run 26, artifacts 18107913727 and 18108319783 with the digests GitHub logged, and prints the hashes of `sqlh.exe` (`ac803721...`) and the tests (`b29fe4d7...`) that `sign` and `build` logged; the draft's `sqlh.exe` is the same file. Its signature is valid.
+- **Tests:** 126 process tests on each of the three images; 94 live tests each on `SQL2025` 17.0.1000.7, `SQL2022` 16.0.1000.6 and `SQL2019` 15.0.2000.5. The instance's identity is checked before the scratch database is made.
+- **The 2017 job** failed as expected, at its connect (TLS, 0x8009030D, exit 2: U12), after its process tests passed. It may fail, so the build is green.
+- This is a rehearsal, not the release step 3 asks for: that one needs the comparison for its dispatch and for its tag run.
 
 **Trial results (2026-12-27).** Run 52185498013, on the temporary branch `trial-actions-certification` (`6045c38`: `certify-trial.yml`, `certify-trial.ps1`; not for `main`), with release run 25's signed exe and tests. Three rounds of the 8 jobs: 8, 7 and 8 passed. The one failure is a test's assumption, not sqlh or the installs (below).
 
