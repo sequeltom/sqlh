@@ -23,6 +23,16 @@ on:
         description: The run that built it, if not this one
         type: string
         default: ''
+      digests:
+        description: >-
+          The hashes sign gave the signed files, and tests-digest, build's of the tests (R100).
+          Required for the run's own release; certify.ps1 has none to check with run-id
+        type: string
+        default: ''
+      tests-digest:
+        description: See digests
+        type: string
+        default: ''
       decides:
         description: >-
           Whether a failed job fails the run. False only while AppVeyor decides (decision 108):
@@ -36,6 +46,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     # A job took about 10 minutes in the trial. The tests' own watchdog ends a hung test.
     timeout-minutes: 45
+    # Runs build output, so it must not be able to change what a later run restores (R99).
+    cache-mode: read
     continue-on-error: ${{ !inputs.decides }}
     strategy:
       fail-fast: false
@@ -96,4 +108,10 @@ jobs:
         SQL: ${{ matrix.sql }}
         LEVEL: ${{ matrix.level }}
         VERSION: ${{ inputs.version }}
-      run: ./scripts/certify.ps1 -Sql $env:SQL -Level $env:LEVEL -Version $env:VERSION -Source source -Dist dist -Tests tests-bin -MediaFolder sql-media
+        DIGESTS: ${{ inputs.digests }}
+        TESTS_DIGEST: ${{ inputs.tests-digest }}
+        RUN_ID: ${{ inputs.run-id }}
+      run: >-
+        ./scripts/certify.ps1 -Sql $env:SQL -Level $env:LEVEL -Version $env:VERSION
+        -Source source -Dist dist -Tests tests-bin -MediaFolder sql-media
+        -Digests $env:DIGESTS -TestsDigest $env:TESTS_DIGEST -EarlierRun:([bool]$env:RUN_ID)

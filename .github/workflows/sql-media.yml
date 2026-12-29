@@ -16,6 +16,9 @@ jobs:
     # Windows, because 2025's files come through Microsoft's downloader.
     runs-on: windows-latest
     timeout-minutes: 45
+    # The one job that writes the cache: it runs this repository's script and Microsoft's
+    # downloader, never anything a build made (R99).
+    cache-mode: write
     continue-on-error: true
     strategy:
       fail-fast: false

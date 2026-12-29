@@ -172,6 +172,15 @@ function Get-File([string]$Url, [string]$Path, [string]$Sha256, [string]$Work) {
     Move-Checked $part $Path $Sha256
 }
 
+# Leaves only $Names in a kept folder, hidden files included: the unpacker runs from one of
+# them, and setup takes any update it finds in the other. A cache may have carried more (R99),
+# or an earlier table's files.
+function Remove-Others([string]$Folder, [string[]]$Names) {
+    Get-ChildItem -LiteralPath $Folder -Force |
+        Where-Object { $file = $_; -not @($Names | Where-Object { [string]::Equals($_, $file.Name) }) } |
+        Remove-Item -Recurse -Force
+}
+
 function Assert-Microsoft([string]$Path) {
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     $signer = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { 'nobody' }
@@ -201,6 +210,7 @@ function Get-Media($Build, [string]$Folder, [string]$Work) {
             Get-File "$($Build.MediaFolder)/$name" (Join-Path $Folder $name) $Build.Media[$name] $Work
         }
     }
+    Remove-Others $Folder @($Build.Media.Keys)
     $name = @($Build.Media.Keys -like '*.exe')[0]
     $program = Join-Path $Folder $name
     Assert-Microsoft $program
@@ -247,8 +257,7 @@ function Install-SqlServer {
             $update = Join-Path $updates ((Split-Path $build.Update.Url -Leaf) -replace '_[0-9a-f]{40}(?=\.exe$)', '')
             Get-File $build.Update.Url $update $build.Update.Sha256 $work
             Assert-Microsoft $update
-            # Setup takes any update it finds in the folder: an earlier table's must not stay.
-            Get-ChildItem -LiteralPath $updates | Where-Object FullName -ne $update | Remove-Item -Recurse -Force
+            Remove-Others $updates (Split-Path $update -Leaf)
         }
         if ($DownloadOnly) { return }
 

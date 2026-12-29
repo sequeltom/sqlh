@@ -215,10 +215,14 @@ try {
     Expect 'kept programs are still checked' @($events -like 'signature *') @('signature M22.exe', 'signature u22.exe', 'signature setup.exe')
     # A bad copy is replaced, an update of an earlier table goes, and a wrong download isn't kept.
     [IO.File]::WriteAllText("$keep\2022\media\M22.box", 'damaged')
-    [IO.File]::WriteAllText("$keep\2022\update\u21.exe", 'an earlier update')
+    # Anything else goes too, before a program runs beside it (R99).
+    $more = "$keep\2022\update\u21.exe", "$keep\2022\update\hidden.exe", "$keep\2022\media\hidden.dll", "$keep\2022\media\M22$([char]0x200B).exe"
+    foreach ($path in $more) { [IO.File]::WriteAllText($path, 'not in the table') }
+    New-Item -ItemType Directory "$keep\2022\media\folder" | Out-Null
+    foreach ($path in $more -like '*hidden*') { (Get-Item -LiteralPath $path).Attributes = 'Hidden' }
     Expect 'a damaged copy' (Run '2022' 'current' -MediaFolder $keep) 'SQLX 16.0.2.2 True'
     Expect 'a damaged copy, events' @($events -match '^(get|warn) ') @('warn the kept M22.box has another SHA-256: downloading it', 'get M22.box')
-    Expect 'an earlier update' @(Get-ChildItem "$keep\2022\update" | ForEach-Object Name) @('u22.exe')
+    Expect 'only what the table names' @(Get-ChildItem "$keep\2022\media", "$keep\2022\update" -Force | ForEach-Object Name | Sort-Object) @('M22.box', 'M22.exe', 'u22.exe')
     Remove-Item "$keep\2022\media\M22.box"
     [void](Run '2022' 'current' { $fake.Tampered = 'M22.box' } -MediaFolder $keep)
     Expect 'a wrong download is not kept' (Test-Path "$keep\2022\media\M22.box") $false

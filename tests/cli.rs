@@ -336,13 +336,15 @@ fn is_stopped_bound(bound: u64, shown: u64, most: u64) -> bool {
     bound > shown && bound <= most && (one_digit || bound == shown + 1)
 }
 
-/// Whether a `-t 1` run's stdout, text or JSON, is batch 1 timing out before the server sent
-/// any of its result: the error and the status line, or a document with no event, and
-/// nothing else. A live server may be that slow, so a live test with `-t 1` can't promise
-/// itself a first row (GitHub's runner, 2026-12-27).
-fn timed_out_before_a_row(stdout: &str) -> bool {
+/// Whether a `-t 1` run's stdout is batch 1 timing out before the server sent any of its
+/// result: the error and the status line, or with `json` a document with no event, and
+/// nothing else. Only in the format asked for: the other one is a defect (R104). A live
+/// server may be that slow, so a live test with `-t 1` can't promise itself a first row
+/// (GitHub's runner, 2026-12-27).
+fn timed_out_before_a_row(stdout: &str, json: bool) -> bool {
     const ERROR: &str = "query timeout after 1 s in batch 1; raise -t or narrow the query";
-    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(stdout) {
+    if json {
+        let doc: serde_json::Value = serde_json::from_str(stdout).unwrap_or_default();
         return doc["error"] == ERROR
             && doc["exit_code"] == 4
             && doc["batches"].as_array().map(Vec::len) == Some(1)
@@ -607,7 +609,9 @@ fn a_timeout_before_a_row_is_told_from_every_other_end() {
     const ERROR: &str = "query timeout after 1 s in batch 1; raise -t or narrow the query";
     const STATUS: &str = "-- failed (exit 4): timeout, 1179 ms; s/d, connect 161 ms\n";
     let text = |before: &str, error: &str, status: &str| {
-        timed_out_before_a_row(&format!("{before}-- error: {error}\n{status}"))
+        let stdout = format!("{before}-- error: {error}\n{status}");
+        assert!(!timed_out_before_a_row(&stdout, true), "text for JSON");
+        timed_out_before_a_row(&stdout, false)
     };
     assert!(text("", ERROR, STATUS));
     assert!(!text("Id:int\n", ERROR, STATUS));
@@ -618,13 +622,16 @@ fn a_timeout_before_a_row_is_told_from_every_other_end() {
         ERROR,
         "-- ok: 1 batch, 5 ms; s/d, connect 1 ms\n"
     ));
-    assert!(!timed_out_before_a_row(""));
+    assert!(!timed_out_before_a_row("", false));
+    assert!(!timed_out_before_a_row("", true));
 
     let json = |events: serde_json::Value, error: &str, exit: i32| {
         let doc = serde_json::json!({
             "batches": [{"batch": 1, "events": events}], "error": error, "exit_code": exit
         });
-        timed_out_before_a_row(&doc.to_string())
+        let stdout = doc.to_string();
+        assert!(!timed_out_before_a_row(&stdout, false), "JSON for text");
+        timed_out_before_a_row(&stdout, true)
     };
     use serde_json::json as j;
     assert!(json(j!([]), ERROR, 4));
@@ -633,7 +640,8 @@ fn a_timeout_before_a_row_is_told_from_every_other_end() {
     assert!(!json(j!([]), "connection lost", 4));
     assert!(!json(j!([]), ERROR, 0));
     assert!(!timed_out_before_a_row(
-        r#"{"batches":[],"error":null,"exit_code":4}"#
+        r#"{"batches":[],"error":null,"exit_code":4}"#,
+        true
     ));
 }
 
@@ -11704,8 +11712,8 @@ mod live {
     #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
     fn a_fast_narrow_result_is_bounded_by_t_in_every_mode() {
         /// The server sent nothing before the deadline: exit 4, and not before `-t`.
-        fn no_row_in_time(r: &Run, own: Duration) -> bool {
-            let none = timed_out_before_a_row(&r.stdout);
+        fn no_row_in_time(r: &Run, own: Duration, json: bool) -> bool {
+            let none = timed_out_before_a_row(&r.stdout, json);
             if none {
                 assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
                 assert!(own >= Duration::from_secs(1), "{own:?}: {}", r.stdout);
@@ -11727,7 +11735,7 @@ mod live {
         // --exact-count in a read-only run: only hidden rows were being read, the rows shown
         // are complete, so the count stops with the run's own exit code (owner decision 6).
         let (r, own) = timed(&p, SO, &["--exact-count"], sql);
-        if !no_row_in_time(&r, own) {
+        if !no_row_in_time(&r, own, false) {
             assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
             let n = bound(&r.stdout);
             assert!(is_stopped_bound(n, 100, 10_000_000), "{n}\n{}", r.stdout);
@@ -11765,7 +11773,7 @@ mod live {
         let json = ["--format", "json", "--max-rows", "0", "--max-output", "0"];
         let (r, own) = timed(&p, SO, &json, sql);
         assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
-        if !no_row_in_time(&r, own) {
+        if !no_row_in_time(&r, own, true) {
             let doc: serde_json::Value = serde_json::from_str(&r.stdout).expect("valid JSON");
             let result = &doc["batches"][0]["events"][0];
             assert_eq!(result["interrupted"], true, "{doc}");
@@ -11777,7 +11785,7 @@ mod live {
         // -t, which a loaded server over a WAN didn't send (78,034 in the second, Azure VM,
         // 2026-11-13), and a live clock can't promise.
         let (r, own) = timed(&p, SO, &["--max-rows", "0", "--max-output", "4096"], sql);
-        if !no_row_in_time(&r, own) {
+        if !no_row_in_time(&r, own, false) {
             assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
             assert!(
                 r.stdout
@@ -11789,7 +11797,7 @@ mod live {
         }
         // The ordinary bounded mode: the budget, not -t, ends it.
         let (r, own) = timed(&p, SO, &[], sql);
-        if !no_row_in_time(&r, own) {
+        if !no_row_in_time(&r, own, false) {
             assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
             assert!(
                 r.stdout

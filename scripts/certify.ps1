@@ -6,8 +6,8 @@
     runners only: it installs SQL Server and rewrites the account's profiles file.
 
 .DESCRIPTION
-    1. The exe is the release's: a valid signature by its publisher, the hashes in
-       SHA256SUMS.txt, and the version asked for.
+    1. The files are the release's: exactly the ones, by hash, that its own build and sign
+       jobs handed over; a valid signature by its publisher; and the version asked for.
     2. The process tests, against the signed exe.
     3. install-sqlserver.ps1 installs the build as a named instance, SQL logins allowed (the
        live tests make some of their own).
@@ -15,8 +15,8 @@
        appveyor-live.ps1 while both services certify, so the two run the same thing.
 
     A failed process test doesn't stop the rest. Exits 1 if anything failed, saying which kind
-    of failure it was: after a failed install, no live test ran and the job may be rerun; a
-    failed test is a finding to diagnose, never rerun until it passes.
+    of failure it was: after a failed install alone the job may be rerun; a failed test is a
+    finding to diagnose, never rerun until it passes.
     Dot-sourced, it defines its functions and runs nothing (scripts/certify.tests.ps1).
 
 .PARAMETER Sql
@@ -34,6 +34,15 @@
 .PARAMETER Tests
     The folder with sqlh-live-tests.exe.
 
+.PARAMETER Digests
+    The hashes sign gave its files, as `<sha256>  <name>` joined by `;`, and -TestsDigest, the
+    one build gave the tests: passed as job outputs, since an artifact can be replaced by
+    another of the same name during the run (R100).
+
+.PARAMETER EarlierRun
+    For a run made by hand on an older release run, whose hashes only its logs hold: says what
+    it tests instead of checking it. Without this, missing hashes are an error.
+
 .PARAMETER MediaFolder
     install-sqlserver.ps1's -MediaFolder: SQL Server's files, from the cache if it had them.
 #>
@@ -45,6 +54,9 @@ param(
     [string]$Source,
     [string]$Dist,
     [string]$Tests,
+    [string]$Digests,
+    [string]$TestsDigest,
+    [switch]$EarlierRun,
     [string]$MediaFolder
 )
 
@@ -53,26 +65,40 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'appveyor-live.ps1')
 
-# The checks appveyor-live.ps1 makes of the exe, and that the sums name exactly what's there.
-function Assert-Release([string]$Dist, [string]$Version) {
+# Whether two lists hold the same lines, in any order. Ordinal: PowerShell's own comparisons
+# are linguistic, and take a name with a zero-width character in it for the plain one (R103).
+function Test-SameLines([string[]]$A, [string[]]$B) {
+    $set = [Collections.Generic.HashSet[string]]::new($A, [StringComparer]::Ordinal)
+    $A.Count -eq $B.Count -and $set.Count -eq $A.Count -and $set.SetEquals($B)
+}
+
+function Get-Digests([string]$Folder, [string]$Except) {
+    @(Get-ChildItem $Folder -Recurse -File -Force | Where-Object { -not [string]::Equals($_.Name, $Except) } | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $([IO.Path]::GetRelativePath($Folder, $_.FullName))"
+        })
+}
+
+# Runs nothing until the last line.
+function Assert-Release([string]$Dist, [string]$Version, [string]$TestsFile, [string]$Digests, [string]$TestsDigest, [bool]$EarlierRun) {
     $exe = Join-Path $Dist 'sqlh.exe'
+    $there = Get-Digests $Dist
+    $testsHash = (Get-FileHash -LiteralPath $TestsFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "$($there -join "`n")`n$testsHash  $(Split-Path $TestsFile -Leaf)"
+    if ($EarlierRun) { Write-Host 'an earlier run: these are the files GitHub holds for it now, not checked against its logs' }
+    else {
+        if (-not $Digests -or -not $TestsDigest) { throw 'no hashes were handed over for the exe and the tests' }
+        if (-not (Test-SameLines ($Digests -split ';') $there)) { throw "the files aren't the ones sign made: $Digests" }
+        if (-not [string]::Equals($testsHash, $TestsDigest)) { throw "the tests aren't the ones build made: $TestsDigest" }
+    }
     $signature = Get-AuthenticodeSignature $exe
     $signer = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { 'nobody' }
     Write-Host "signature: $($signature.Status), $signer"
     if ("$($signature.Status)" -ne 'Valid' -or $signer -notmatch '(^|, )CN=Thomas Willwerth(,|$)') {
         throw "sqlh.exe isn't validly signed by the release's publisher: $($signature.Status), signed by $signer"
     }
-    $listed = @()
-    foreach ($line in Get-Content (Join-Path $Dist 'SHA256SUMS.txt')) {
-        $hash, $file = $line -split '  ', 2
-        $listed += $file
-        if ((Get-FileHash (Join-Path $Dist $file) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) {
-            throw "$file doesn't match SHA256SUMS.txt"
-        }
-    }
-    $there = @(Get-ChildItem $Dist -File | Where-Object Name -ne 'SHA256SUMS.txt' | ForEach-Object Name)
-    if (($listed | Sort-Object) -join '|' -cne (($there | Sort-Object) -join '|')) {
-        throw "SHA256SUMS.txt lists $($listed -join ', '), but the release has $($there -join ', ')"
+    $listed = @(Get-Content (Join-Path $Dist 'SHA256SUMS.txt'))
+    if (-not $listed -or -not (Test-SameLines $listed (Get-Digests $Dist 'SHA256SUMS.txt'))) {
+        throw "SHA256SUMS.txt doesn't list exactly these files: $($listed -join '; ')"
     }
     $reported = Get-ReportedVersion $exe
     Write-Host $reported
@@ -87,8 +113,8 @@ function Install-Instance([string]$Sql, [string]$Level, [string]$Instance, [stri
 }
 
 # Runs the stages. Returns what failed, each as Kind (exe, tests or install) and Text, and how
-# long each stage took.
-function Invoke-Certification([string]$Sql, [string]$Level, [string]$Version, [string]$Dist, $TestsExe, [string]$MediaFolder, [string]$Config) {
+# long each stage took. $Release is what Assert-Release takes after the version.
+function Invoke-Certification([string]$Sql, [string]$Level, [string]$Version, [string]$Dist, $TestsExe, [string]$MediaFolder, [string]$Config, [hashtable]$Release) {
     $failures = @()
     $times = [ordered]@{}
     $stage = $null
@@ -97,13 +123,13 @@ function Invoke-Certification([string]$Sql, [string]$Level, [string]$Version, [s
     try {
         $stage = 'exe'
         Write-Host '== the exe' -ForegroundColor Cyan
-        Assert-Release $Dist $Version
+        Assert-Release $Dist $Version @Release
         $times[$stage] = $clock.Elapsed; $clock.Restart()
 
         $stage = 'process tests'
         Write-Host "== $stage" -ForegroundColor Cyan
-        & $TestsExe | Out-Host
-        if ($LASTEXITCODE) { $failures += [pscustomobject]@{ Kind = 'tests'; Text = "process tests: exit $LASTEXITCODE" } }
+        try { Invoke-Tests $TestsExe }
+        catch { $failures += [pscustomobject]@{ Kind = 'tests'; Text = "process tests: $($_.Exception.Message)" } }
         $times[$stage] = $clock.Elapsed; $clock.Restart()
 
         $stage = 'install'
@@ -114,7 +140,7 @@ function Invoke-Certification([string]$Sql, [string]$Level, [string]$Version, [s
 
         $stage = 'live tests'
         Write-Host "== $stage" -ForegroundColor Cyan
-        $result = Test-Instance $installed.Instance (Join-Path $Dist 'sqlh.exe') $TestsExe $Config
+        $result = Test-Instance $installed.Instance (Join-Path $Dist 'sqlh.exe') $TestsExe $Config $installed.Build
         foreach ($text in $result.Failures) { $failures += [pscustomobject]@{ Kind = 'tests'; Text = $text } }
         $times[$stage] = $clock.Elapsed
     }
@@ -127,9 +153,9 @@ function Invoke-Certification([string]$Sql, [string]$Level, [string]$Version, [s
 }
 
 function Get-Advice([string[]]$Kinds) {
-    if ($Kinds -contains 'exe') { return "The exe isn't this release's: nothing was run. Find out why before anything else." }
+    if ($Kinds -contains 'exe') { return "The files aren't this release's, and no test was run. Find out why before anything else." }
     if ($Kinds -contains 'tests') { return "A test failed: a finding to diagnose. Don't rerun it until it passes." }
-    if ($Kinds -contains 'install') { return 'SQL Server was not installed, and no live test ran. This job may be rerun.' }
+    if ($Kinds -contains 'install') { return 'The process tests passed, but SQL Server could not be made ready, so no live test ran. This job may be rerun.' }
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -148,7 +174,9 @@ $env:SQLH_TEST_TMPDIR = Join-Path $env:RUNNER_TEMP 'sqlh-tests'
 $config = Join-Path $env:USERPROFILE '.sqlh\profiles.toml'
 New-Item -ItemType Directory -Force $env:SQLH_TEST_TMPDIR, (Split-Path $config) | Out-Null
 
-$run = Invoke-Certification $Sql $Level $Version $Dist $testsExe $MediaFolder $config
+$run = Invoke-Certification $Sql $Level $Version $Dist $testsExe $MediaFolder $config @{
+    TestsFile = $testsExe; Digests = $Digests; TestsDigest = $TestsDigest; EarlierRun = $EarlierRun
+}
 $took = ($run.Times.GetEnumerator() | ForEach-Object { "$($_.Key) $([int]$_.Value.TotalSeconds) s" }) -join ', '
 $failed = @($run.Failures)
 $line = "sqlh $Version, SQL Server $Sql ${Level}: $(if ($failed) { 'FAILED' } else { 'passed' }) ($took)"

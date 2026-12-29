@@ -15,6 +15,9 @@ on:
 permissions:
   contents: read
 
+# As in release.yml (R99).
+cache-mode: none
+
 jobs:
   find:
     runs-on: ubuntu-latest
@@ -51,6 +54,7 @@ jobs:
 
   media:
     needs: find
+    cache-mode: write
     uses: ./.github/workflows/sql-media.yml
 
   certify:
@@ -58,6 +62,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+    cache-mode: read
     uses: ./.github/workflows/certify.yml
     with:
       version: ${{ needs.find.outputs.version }}

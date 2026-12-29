@@ -134,12 +134,25 @@ function Wait-Instance([string]$Instance) {
     throw "SQL Browser didn't report it on a port that takes a connection within $($script:ReadySeconds) s; the last ask: $cause"
 }
 
+# Runs the tests' binary, its output to the host. An error unless it succeeded and ran at least
+# one test: a filter that matches nothing exits 0 (R102).
+function Invoke-Tests($TestsExe, [string[]]$Arguments = @()) {
+    $passed = 0
+    & $TestsExe @Arguments | ForEach-Object {
+        if ($_ -match '^test result: ok\. (\d+) passed;') { $passed += [int]$Matches[1] }
+        $_
+    } | Out-Host
+    if ($LASTEXITCODE) { throw "exit $LASTEXITCODE" }
+    if (-not $passed) { throw 'exit 0, but no test ran' }
+}
+
 # One instance, from start to stop. Returns its failures, each naming its stage, and whether
 # its service is known to have stopped. Any error, a cmdlet's or an executable's exit code,
 # ends the instance's work at its stage; the stop is always tried. `$Exe` and `$TestsExe` are
 # paths, or script blocks in the mock test. Their output goes to the host, not into the
-# result.
-function Test-Instance([string]$Instance, $Exe, $TestsExe, [string]$Config) {
+# result. Before the first write, the server the profile reaches must say it is the instance,
+# and be $Build if given (R101): the tests would pass on another one just as well.
+function Test-Instance([string]$Instance, $Exe, $TestsExe, [string]$Config, [string]$Build) {
     $failures = @()
     $service = "MSSQL`$$Instance"
     $stage = 'start'
@@ -159,13 +172,20 @@ function Test-Instance([string]$Instance, $Exe, $TestsExe, [string]$Config) {
         [IO.File]::WriteAllText($Config, $toml)
         & $Exe --profile $name -Q "SELECT @@VERSION AS version, SUSER_SNAME() AS login, IS_SRVROLEMEMBER('sysadmin') AS sysadmin, auth_scheme, net_transport FROM sys.dm_exec_connections WHERE session_id = @@SPID" | Out-Host
         if ($LASTEXITCODE) { throw "exit $LASTEXITCODE" }
+        $stage = 'identity'
+        $said = @(& $Exe --profile $name -Q "SELECT CONCAT(CONVERT(nvarchar(128), SERVERPROPERTY('InstanceName')), N' ', CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion'))) AS running")
+        $said | Out-Host
+        if ($LASTEXITCODE) { throw "exit $LASTEXITCODE" }
+        $expected = if ($Build) { [regex]::Escape($Build) } else { '[\d.]+' }
+        if (@($said -match "\A$([regex]::Escape($Instance)) $expected\z").Count -ne 1) {
+            throw "the profile reaches another server than $Instance $Build"
+        }
         $stage = 'scratch database'
         & $Exe --profile $name --allow-write -i tests/fixtures/sqlh_test.sql | Out-Host
         if ($LASTEXITCODE) { throw "exit $LASTEXITCODE" }
         $stage = 'live tests'
         $env:SQLH_TEST_PROFILE = $name
-        & $TestsExe --ignored live | Out-Host
-        if ($LASTEXITCODE) { throw "exit $LASTEXITCODE" }
+        Invoke-Tests $TestsExe @('--ignored', 'live')
     }
     catch {
         $failures += "$Instance (${stage}): $($_.Exception.Message)"
@@ -264,6 +284,8 @@ foreach ($a in $signed[0], $tests[0]) {
     if (-not $a.digest -or $digest -ne $a.digest) {
         throw "$($a.name).zip is $digest; the run recorded $($a.digest)"
     }
+    # To hold against what the run's own build and sign jobs logged (R100).
+    Write-Host "$($a.name): artifact $($a.id), $digest"
     Expand-Archive $zip (Join-Path $work $a.name)
 }
 # Nothing below needs GitHub: what runs next (the tests, the exe) doesn't inherit the token.
@@ -272,6 +294,7 @@ Remove-Item Env:SQLH_GITHUB_TOKEN
 $dist = Join-Path $work $signed[0].name
 $exe = Join-Path $dist 'sqlh.exe'
 $testsExe = Join-Path $work 'sqlh-live-tests\sqlh-live-tests.exe'
+foreach ($file in $exe, $testsExe) { Write-Host "$((Get-FileHash $file -Algorithm SHA256).Hash.ToLower())  $(Split-Path $file -Leaf)" }
 
 # 2. The exe is the release's, signed and whole.
 $signature = Get-AuthenticodeSignature $exe
@@ -301,8 +324,8 @@ $failed = @()
 
 # 3. The process tests, against the signed exe.
 Write-Host '== process tests' -ForegroundColor Cyan
-& $testsExe
-if ($LASTEXITCODE) { $failed += "process tests: exit $LASTEXITCODE" }
+try { Invoke-Tests $testsExe }
+catch { $failed += "process tests: $($_.Exception.Message)" }
 
 # 4. The live tests, instance by instance.
 $installed = @((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL').PSObject.Properties.Name |
