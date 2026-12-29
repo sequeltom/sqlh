@@ -20,6 +20,10 @@ on:
 permissions:
   contents: read
 
+# The check runs what it builds; the default would let it write main's cache, which a release's
+# certification reads (R99).
+cache-mode: none
+
 jobs:
   changes:
     runs-on: ubuntu-latest

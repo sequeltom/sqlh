@@ -336,6 +336,25 @@ fn is_stopped_bound(bound: u64, shown: u64, most: u64) -> bool {
     bound > shown && bound <= most && (one_digit || bound == shown + 1)
 }
 
+/// Whether a `-t 1` run's stdout is batch 1 timing out before the server sent any of its
+/// result: the error and the status line, or with `json` a document with no event, and
+/// nothing else. Only in the format asked for: the other one is a defect (R104). A live
+/// server may be that slow, so a live test with `-t 1` can't promise itself a first row
+/// (GitHub's runner, 2026-12-27).
+fn timed_out_before_a_row(stdout: &str, json: bool) -> bool {
+    const ERROR: &str = "query timeout after 1 s in batch 1; raise -t or narrow the query";
+    if json {
+        let doc: serde_json::Value = serde_json::from_str(stdout).unwrap_or_default();
+        return doc["error"] == ERROR
+            && doc["exit_code"] == 4
+            && doc["batches"].as_array().map(Vec::len) == Some(1)
+            && doc["batches"][0]["events"] == serde_json::json!([]);
+    }
+    let lines: Vec<&str> = stdout.lines().collect();
+    matches!(lines[..], [error, status] if error.strip_prefix("-- error: ") == Some(ERROR)
+        && status.starts_with("-- failed (exit 4): timeout, "))
+}
+
 /// A stream whose reader is already gone, so every write to it fails: a harness that
 /// stopped reading. Unlike closing a pipe after spawning, this can't race the child.
 fn closed() -> Stdio {
@@ -581,6 +600,49 @@ fn a_stopped_bound_is_checked_for_its_shape_not_a_throughput() {
     // The rows shown plus one, where that is more than the floor (100 shown, 154 counted).
     assert!(is_stopped_bound(101, 100, 20_000));
     assert!(!is_stopped_bound(102, 100, 20_000));
+}
+
+// `timed_out_before_a_row` excuses a slow server only: any part of a result, another error or
+// another exit code is still the live test's to judge.
+#[test]
+fn a_timeout_before_a_row_is_told_from_every_other_end() {
+    const ERROR: &str = "query timeout after 1 s in batch 1; raise -t or narrow the query";
+    const STATUS: &str = "-- failed (exit 4): timeout, 1179 ms; s/d, connect 161 ms\n";
+    let text = |before: &str, error: &str, status: &str| {
+        let stdout = format!("{before}-- error: {error}\n{status}");
+        assert!(!timed_out_before_a_row(&stdout, true), "text for JSON");
+        timed_out_before_a_row(&stdout, false)
+    };
+    assert!(text("", ERROR, STATUS));
+    assert!(!text("Id:int\n", ERROR, STATUS));
+    assert!(!text("Id:int\n1000001\n", ERROR, STATUS));
+    assert!(!text("", "connection lost", STATUS));
+    assert!(!text(
+        "",
+        ERROR,
+        "-- ok: 1 batch, 5 ms; s/d, connect 1 ms\n"
+    ));
+    assert!(!timed_out_before_a_row("", false));
+    assert!(!timed_out_before_a_row("", true));
+
+    let json = |events: serde_json::Value, error: &str, exit: i32| {
+        let doc = serde_json::json!({
+            "batches": [{"batch": 1, "events": events}], "error": error, "exit_code": exit
+        });
+        let stdout = doc.to_string();
+        assert!(!timed_out_before_a_row(&stdout, false), "JSON for text");
+        timed_out_before_a_row(&stdout, true)
+    };
+    use serde_json::json as j;
+    assert!(json(j!([]), ERROR, 4));
+    // A result that was cut but doesn't say so is the defect the live test looks for.
+    assert!(!json(j!([{"type": "result", "rows": []}]), ERROR, 4));
+    assert!(!json(j!([]), "connection lost", 4));
+    assert!(!json(j!([]), ERROR, 0));
+    assert!(!timed_out_before_a_row(
+        r#"{"batches":[],"error":null,"exit_code":4}"#,
+        true
+    ));
 }
 
 #[test]
@@ -11642,10 +11704,22 @@ mod live {
         "-- error: query timeout after 1 s in batch 1; raise -t or narrow the query\n";
 
     // A fast, narrow result: 10 million rows of one int. Each mode ends within the deadline
-    // plus the grace, with the exit code and the output its rule gives.
+    // plus the grace, with the exit code and the output its rule gives. Where a case looks at
+    // rows, a server that sent none within the second gets the plain timeout instead
+    // (`no_row_in_time`); what a deadline does to rows that did arrive is also held against
+    // the fake server, where their arrival is arranged (`src/db/mod.rs`, `src/output/json.rs`).
     #[test]
     #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
     fn a_fast_narrow_result_is_bounded_by_t_in_every_mode() {
+        /// The server sent nothing before the deadline: exit 4, and not before `-t`.
+        fn no_row_in_time(r: &Run, own: Duration, json: bool) -> bool {
+            let none = timed_out_before_a_row(&r.stdout, json);
+            if none {
+                assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
+                assert!(own >= Duration::from_secs(1), "{own:?}: {}", r.stdout);
+            }
+            none
+        }
         let (p, _) = target();
         let sql = &votes(10_000_000);
         // Writes allowed: exact, and a failure when the time is up (a stop could skip a COMMIT).
@@ -11660,28 +11734,30 @@ mod live {
         );
         // --exact-count in a read-only run: only hidden rows were being read, the rows shown
         // are complete, so the count stops with the run's own exit code (owner decision 6).
-        let (r, _) = timed(&p, SO, &["--exact-count"], sql);
-        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-        let n = bound(&r.stdout);
-        assert!(is_stopped_bound(n, 100, 10_000_000), "{n}\n{}", r.stdout);
-        assert!(
-            r.stdout.contains(&format!(
-                "-- 100 of ≥{n} rows shown (--max-rows 100; counting stopped)\n"
-            )),
-            "{}",
-            r.stdout
-        );
-        assert!(
-            r.stdout
-                .contains("so its total is a lower bound; raise -t to count longer\n"),
-            "{}",
-            r.stdout
-        );
-        assert!(
-            last_line(&r.stdout).starts_with("-- ok: 1 batch, counting stopped in 1, "),
-            "{}",
-            r.stdout
-        );
+        let (r, own) = timed(&p, SO, &["--exact-count"], sql);
+        if !no_row_in_time(&r, own, false) {
+            assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+            let n = bound(&r.stdout);
+            assert!(is_stopped_bound(n, 100, 10_000_000), "{n}\n{}", r.stdout);
+            assert!(
+                r.stdout.contains(&format!(
+                    "-- 100 of ≥{n} rows shown (--max-rows 100; counting stopped)\n"
+                )),
+                "{}",
+                r.stdout
+            );
+            assert!(
+                r.stdout
+                    .contains("so its total is a lower bound; raise -t to count longer\n"),
+                "{}",
+                r.stdout
+            );
+            assert!(
+                last_line(&r.stdout).starts_with("-- ok: 1 batch, counting stopped in 1, "),
+                "{}",
+                r.stdout
+            );
+        }
         // Every row shown, no output limit: the rows being produced are rows to show, so it is
         // a failure. (The default read-only mode, with its 250 ms count, has nothing hidden.)
         let (r, _) = timed(&p, SO, &["--max-rows", "0", "--max-output", "0"], sql);
@@ -11695,36 +11771,42 @@ mod live {
         );
         // The same in JSON: the result that was cut is not exact, and says so.
         let json = ["--format", "json", "--max-rows", "0", "--max-output", "0"];
-        let (r, _) = timed(&p, SO, &json, sql);
+        let (r, own) = timed(&p, SO, &json, sql);
         assert_eq!(r.code, 4, "{}{}", r.stdout, r.stderr);
-        let doc: serde_json::Value = serde_json::from_str(&r.stdout).expect("valid JSON");
-        let result = &doc["batches"][0]["events"][0];
-        assert_eq!(result["interrupted"], true, "{doc}");
-        assert_eq!(result["row_count_exact"], false, "{doc}");
+        if !no_row_in_time(&r, own, true) {
+            let doc: serde_json::Value = serde_json::from_str(&r.stdout).expect("valid JSON");
+            let result = &doc["batches"][0]["events"][0];
+            assert_eq!(result["interrupted"], true, "{doc}");
+            assert_eq!(result["row_count_exact"], false, "{doc}");
+        }
         // --max-rows 0 with an output budget: the rows past the budget are hidden, and the
         // 250 ms count ends the run long before -t. The smallest budget (4096 bytes, about 500
         // rows) is reached at any throughput; the default 1 MB needs about 125,000 rows within
         // -t, which a loaded server over a WAN didn't send (78,034 in the second, Azure VM,
         // 2026-11-13), and a live clock can't promise.
-        let (r, elapsed) = timed(&p, SO, &["--max-rows", "0", "--max-output", "4096"], sql);
-        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-        assert!(
-            r.stdout
-                .contains("rows shown (--max-output; counting stopped)\n"),
-            "{}",
-            r.stdout
-        );
-        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+        let (r, own) = timed(&p, SO, &["--max-rows", "0", "--max-output", "4096"], sql);
+        if !no_row_in_time(&r, own, false) {
+            assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+            assert!(
+                r.stdout
+                    .contains("rows shown (--max-output; counting stopped)\n"),
+                "{}",
+                r.stdout
+            );
+            assert!(own < Duration::from_secs(4), "{own:?}");
+        }
         // The ordinary bounded mode: the budget, not -t, ends it.
-        let (r, elapsed) = timed(&p, SO, &[], sql);
-        assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
-        assert!(
-            r.stdout
-                .contains("so its total is a lower bound; --exact-count counts every row\n"),
-            "{}",
-            r.stdout
-        );
-        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+        let (r, own) = timed(&p, SO, &[], sql);
+        if !no_row_in_time(&r, own, false) {
+            assert_eq!(r.code, 0, "{}{}", r.stdout, r.stderr);
+            assert!(
+                r.stdout
+                    .contains("so its total is a lower bound; --exact-count counts every row\n"),
+                "{}",
+                r.stdout
+            );
+            assert!(own < Duration::from_secs(4), "{own:?}");
+        }
     }
 
     // A single large value that is shown (cut to --max-cell as it arrives), 256 MB built on

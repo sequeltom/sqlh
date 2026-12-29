@@ -109,6 +109,9 @@ $script:events = New-Object System.Collections.Generic.List[string]
 $script:startFails = @('MSSQL$SQLA')
 $script:stopFails = @('MSSQL$SQLC')
 $script:liveExit = @{ ci_sqlb = 1 }
+$script:ran = 94
+# What the server a profile reaches says it is.
+$script:running = @{ ci_sqlb = 'SQLB 16.0.1.1'; ci_sqlc = 'SQLC 15.0.1.1'; ci_sqld = 'SQLD 17.0.1.1' }
 
 # Functions take precedence over the cmdlets of the same name.
 function Start-Service([string]$Name) {
@@ -144,11 +147,13 @@ function Start-Sleep([int]$Milliseconds) {
 $exe = {
     $script:events.Add("sqlh $($args[1])")
     'sqlh output, not a result'
+    if ($args[3] -like '*InstanceName*') { $script:running[$args[1]] }
     $global:LASTEXITCODE = 0
 }
 $tests = {
     $script:events.Add("tests $env:SQLH_TEST_PROFILE")
     'test output, not a result'
+    "test result: ok. $($script:ran) passed; 0 failed"
     $code = $script:liveExit[$env:SQLH_TEST_PROFILE]
     $global:LASTEXITCODE = if ($code) { $code } else { 0 }
 }
@@ -177,12 +182,12 @@ $expectedFailures = @(
 # ask's cause; after a failed stop nothing else is started.
 $expectedEvents = @(
     'start MSSQL$SQLA', 'stop MSSQL$SQLA'
-    'start MSSQL$SQLB', 'ask SQLB 3000', 'sqlh ci_sqlb', 'sqlh ci_sqlb', 'tests ci_sqlb', 'stop MSSQL$SQLB'
+    'start MSSQL$SQLB', 'ask SQLB 3000', 'sqlh ci_sqlb', 'sqlh ci_sqlb', 'sqlh ci_sqlb', 'tests ci_sqlb', 'stop MSSQL$SQLB'
     'start MSSQL$SQLD', 'ask SQLD 3000', 'sleep 1000', 'ask SQLD 3000', 'sleep 1000', 'ask SQLD 1000'
-    'sqlh ci_sqld', 'sqlh ci_sqld', 'tests ci_sqld', 'stop MSSQL$SQLD'
+    'sqlh ci_sqld', 'sqlh ci_sqld', 'sqlh ci_sqld', 'tests ci_sqld', 'stop MSSQL$SQLD'
     'start MSSQL$SQLR', 'ask SQLR 3000', 'sleep 1000', 'ask SQLR 3000', 'sleep 1000', 'ask SQLR 1600', 'sleep 900'
     'stop MSSQL$SQLR'
-    'start MSSQL$SQLC', 'ask SQLC 3000', 'sqlh ci_sqlc', 'sqlh ci_sqlc', 'tests ci_sqlc', 'stop MSSQL$SQLC'
+    'start MSSQL$SQLC', 'ask SQLC 3000', 'sqlh ci_sqlc', 'sqlh ci_sqlc', 'sqlh ci_sqlc', 'tests ci_sqlc', 'stop MSSQL$SQLC'
 )
 
 if (($failures -join "`n") -cne ($expectedFailures -join "`n")) {
@@ -191,9 +196,38 @@ if (($failures -join "`n") -cne ($expectedFailures -join "`n")) {
 if (($script:events -join "`n") -cne ($expectedEvents -join "`n")) {
     $wrong += "events:`n  $($script:events -join "`n  ")`nexpected:`n  $($expectedEvents -join "`n  ")"
 }
+
+# The server that answers has to be the instance, on its build, before anything is written
+# (R101); and a run of no tests isn't a pass (R102).
+$other = "the profile reaches another server than SQLB"
+$identities = @(
+    @{ Case = 'its build'; Says = 'SQLB 16.0.1.1'; Build = '16.0.1.1'; Failure = ''; Runs = $true }
+    @{ Case = 'another build'; Says = 'SQLB 16.0.1.10'; Build = '16.0.1.1'; Failure = "SQLB (identity): $other 16.0.1.1" }
+    @{ Case = 'another instance'; Says = 'SQLBB 16.0.1.1'; Build = '16.0.1.1'; Failure = "SQLB (identity): $other 16.0.1.1" }
+    @{ Case = 'a longer name'; Says = 'ASQLB 16.0.1.1'; Build = '16.0.1.1'; Failure = "SQLB (identity): $other 16.0.1.1" }
+    @{ Case = 'a default instance'; Says = ' 16.0.1.1'; Build = ''; Failure = "SQLB (identity): $other " }
+    @{ Case = 'no answer'; Says = $null; Build = ''; Failure = "SQLB (identity): $other " }
+    @{ Case = 'no tests'; Says = 'SQLB 16.0.1.1'; Build = ''; Ran = 0; Failure = 'SQLB (live tests): exit 0, but no test ran'; Runs = $true }
+)
+$script:liveExit = @{}
+try {
+    foreach ($i in $identities) {
+        $script:events.Clear()
+        $script:running['ci_sqlb'] = $i.Says
+        $script:ran = if ($i.ContainsKey('Ran')) { $i.Ran } else { 94 }
+        $result = Test-Instance 'SQLB' $exe $tests $config $i.Build 6>$null
+        if (($result.Failures -join '; ') -cne $i.Failure) { $wrong += "identity, $($i.Case): '$($result.Failures -join '; ')', expected '$($i.Failure)'" }
+        # Two asks of the server, then the scratch database's script only if it is the one.
+        $calls = @($script:events | Where-Object { $_ -like 'sqlh *' }).Count
+        $expected = if ($i.ContainsKey('Runs')) { 3 } else { 2 }
+        if ($calls -ne $expected) { $wrong += "identity, $($i.Case): sqlh ran $calls times, expected $expected" }
+    }
+}
+finally { Remove-Item $config -ErrorAction SilentlyContinue }
+
 if ($wrong) {
     Write-Host ($wrong -join "`n") -ForegroundColor Red
     exit 1
 }
-Write-Host 'appveyor-live.ps1: Browser answers read, connects wait for Browser within the budget, instance failures collected, stops tried, conflicts skipped'
+Write-Host 'appveyor-live.ps1: Browser answers read, connects wait for Browser within the budget, the right server checked before a write, instance failures collected, stops tried, conflicts skipped'
 exit 0

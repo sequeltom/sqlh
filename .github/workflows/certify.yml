@@ -1,0 +1,117 @@
+# Release certification (decisions 108 to 112; docs/PLAN.md §4, Release certification on GitHub
+# Actions): the release's signed exe and the tests built with it, against eight SQL Server
+# builds, each installed for its job by scripts/install-sqlserver.ps1. Compiles nothing.
+# scripts/certify.ps1 is the whole of a job; this file says on what it runs.
+#
+# Called by release.yml, and by certify-run.yml for an earlier run. No secrets and no
+# environment. Permissions are the caller's to give, since a called workflow can't have more:
+# `contents: read`, and `actions: read` only for another run's artifacts.
+name: Certify
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The sqlh version, as in the artifact sqlh-<version>
+        required: true
+        type: string
+      commit:
+        description: The commit the release was built from; its tests read files from it
+        required: true
+        type: string
+      run-id:
+        description: The run that built it, if not this one
+        type: string
+        default: ''
+      digests:
+        description: >-
+          The hashes sign gave the signed files, and tests-digest, build's of the tests (R100).
+          Required for the run's own release; certify.ps1 has none to check with run-id
+        type: string
+        default: ''
+      tests-digest:
+        description: See digests
+        type: string
+        default: ''
+      decides:
+        description: >-
+          Whether a failed job fails the run. False only while AppVeyor decides (decision 108):
+          appveyor-live.ps1 takes only a release run that succeeded.
+        required: true
+        type: boolean
+
+jobs:
+  certify:
+    name: SQL Server ${{ matrix.sql }}, ${{ matrix.level }}
+    runs-on: ${{ matrix.os }}
+    # A job took about 10 minutes in the trial. The tests' own watchdog ends a hung test.
+    timeout-minutes: 45
+    # Runs build output, so it must not be able to change what a later run restores (R99).
+    cache-mode: read
+    continue-on-error: ${{ !inputs.decides }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Strings: they name a table's entries. 2025's setup asks for a restart on
+        # windows-2025, and Microsoft supports 2017 on no image newer than windows-2022.
+        sql: ['2017', '2019', '2022', '2025']
+        level: [first, current]
+        include:
+        - { sql: '2017', os: windows-2022 }
+        - { sql: '2019', os: windows-2025 }
+        - { sql: '2022', os: windows-2025 }
+        - { sql: '2025', os: windows-2022 }
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    # This run's commit for a release, an older one for certify-run.yml, which may be from
+    # before certify.ps1.
+    - name: The release's source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ inputs.commit }}
+        path: source
+        persist-credentials: false
+
+    # Without a token the action looks in this run and ignores run-id.
+    - name: Download signed
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: sqlh-${{ inputs.version }}
+        path: dist
+        run-id: ${{ inputs.run-id || github.run_id }}
+        github-token: ${{ inputs.run-id && github.token || '' }}
+
+    - name: Download tests
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: sqlh-live-tests
+        path: tests-bin
+        run-id: ${{ inputs.run-id || github.run_id }}
+        github-token: ${{ inputs.run-id && github.token || '' }}
+
+    # From sql-media.yml, with the same path and key. A miss is only slower: the install
+    # downloads what isn't there, and checks every file's hash either way.
+    - name: SQL Server's files
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      continue-on-error: true
+      with:
+        path: sql-media
+        key: sqlserver-${{ matrix.sql }}-${{ hashFiles('scripts/install-sqlserver.ps1', 'scripts/sqlserver-builds.psd1') }}
+
+    - name: Certify
+      shell: pwsh
+      env:
+        SQL: ${{ matrix.sql }}
+        LEVEL: ${{ matrix.level }}
+        VERSION: ${{ inputs.version }}
+        DIGESTS: ${{ inputs.digests }}
+        TESTS_DIGEST: ${{ inputs.tests-digest }}
+        RUN_ID: ${{ inputs.run-id }}
+      run: >-
+        ./scripts/certify.ps1 -Sql $env:SQL -Level $env:LEVEL -Version $env:VERSION
+        -Source source -Dist dist -Tests tests-bin -MediaFolder sql-media
+        -Digests $env:DIGESTS -TestsDigest $env:TESTS_DIGEST -EarlierRun:([bool]$env:RUN_ID)

@@ -1,0 +1,71 @@
+# Certifies an earlier release run by hand (docs/PLAN.md §4, Release certification on GitHub
+# Actions): its signed exe and tests, while GitHub keeps them (the tests, 30 days), with this
+# branch's certify.ps1 and table of SQL Server builds. Its own workflow because it needs
+# `actions: read`, which a release run's certification doesn't get. Changes no release.
+name: Certify a release run
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: The release run's id, the number that ends its URL
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# As in release.yml (R99).
+cache-mode: none
+
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      version: ${{ steps.find.outputs.version }}
+      commit: ${{ steps.find.outputs.commit }}
+
+    steps:
+    - name: Find
+      id: find
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN_ID: ${{ inputs.run-id }}
+      run: |
+        if ($env:RUN_ID -cnotmatch '\A[0-9]+\z') { throw "not a run id: $env:RUN_ID" }
+        $path = "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN_ID"
+        $run = gh api $path | ConvertFrom-Json
+        if ($LASTEXITCODE) { throw "no run $env:RUN_ID" }
+        if ($run.path -cne '.github/workflows/release.yml') { throw "run $env:RUN_ID is $($run.path)'s, not a release run" }
+        $artifacts = @((gh api "$path/artifacts?per_page=100" | ConvertFrom-Json).artifacts | Where-Object { -not $_.expired })
+        if ($LASTEXITCODE) { throw "couldn't list run $env:RUN_ID's artifacts" }
+        $signed = @($artifacts | Where-Object name -cmatch '\Asqlh-\d')
+        if ($signed.Count -ne 1 -or @($artifacts | Where-Object name -ceq 'sqlh-live-tests').Count -ne 1) {
+          throw "run $env:RUN_ID has no single signed exe and tests left: $($artifacts.name -join ', ')"
+        }
+        $version = $signed[0].name.Substring('sqlh-'.Length)
+        "version=$version" >> $env:GITHUB_OUTPUT
+        "commit=$($run.head_sha)" >> $env:GITHUB_OUTPUT
+        "sqlh $version, built from $($run.head_sha) by release run $($run.run_number)"
+
+  media:
+    needs: find
+    cache-mode: write
+    uses: ./.github/workflows/sql-media.yml
+
+  certify:
+    needs: [find, media]
+    permissions:
+      contents: read
+      actions: read
+    cache-mode: read
+    uses: ./.github/workflows/certify.yml
+    with:
+      version: ${{ needs.find.outputs.version }}
+      commit: ${{ needs.find.outputs.commit }}
+      run-id: ${{ inputs.run-id }}
+      decides: true

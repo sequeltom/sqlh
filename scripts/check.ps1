@@ -7,7 +7,8 @@
     Runs, in order, and stops at the first failure with a non-zero exit code:
       1. Cargo.lock is current: cargo metadata --locked
       2. cargo fmt --check, then scripts/appveyor-live.tests.ps1,
-         scripts/upstream-watch.tests.ps1 and scripts/ci-changes.tests.ps1 (mocked; no
+         scripts/upstream-watch.tests.ps1, scripts/ci-changes.tests.ps1,
+         scripts/install-sqlserver.tests.ps1 and scripts/certify.tests.ps1 (mocked; no
          service or network touched)
       3. cargo clippy --all-targets -- -D warnings, without and with --features timing
       4. cargo test (unit and process-level tests; no server needed)
@@ -112,6 +113,18 @@ Step 'Upstream watch (mocked)' {
 # reads them, in pwsh as the workflow runs it.
 Step 'CI change filter (mocked)' {
     $out = pwsh -NoProfile -File scripts/ci-changes.tests.ps1 2>&1
+    if ($LASTEXITCODE) { $out | Write-Host } else { $out | Select-Object -Last 1 | Write-Host }
+}
+# The SQL Server install for release certification (decisions 109, 110), nothing downloaded or
+# installed, and its table of builds; in pwsh as the workflows run it.
+Step 'SQL Server install (mocked)' {
+    $out = pwsh -NoProfile -File scripts/install-sqlserver.tests.ps1 2>&1
+    if ($LASTEXITCODE) { $out | Write-Host } else { $out | Select-Object -Last 1 | Write-Host }
+}
+# What a certification job runs, in what order, and what it calls a failure (decision 108),
+# nothing installed; in pwsh as certify.yml runs it.
+Step 'Certification (mocked)' {
+    $out = pwsh -NoProfile -File scripts/certify.tests.ps1 2>&1
     if ($LASTEXITCODE) { $out | Write-Host } else { $out | Select-Object -Last 1 | Write-Host }
 }
 Step 'cargo clippy' { cargo clippy --locked --all-targets -- -D warnings }

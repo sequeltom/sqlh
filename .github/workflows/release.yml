@@ -5,16 +5,20 @@
 #   push a tag v<x.y.z>   a release build; the tag must match Cargo.toml's version
 #   run it by hand        a pre-release build, v<x.y.z>-dev.<run number>
 #
-# Four jobs, so that no code from the build (dependencies, build scripts, the exe itself) runs
-# where the signing identity or write access can be reached (R22):
+# Its jobs are apart so that no code from the build (dependencies, build scripts, the exe
+# itself) runs where the signing identity or write access can be reached (R22):
 #   build    read-only; builds and checks, runs the unsigned exe, uploads it with the notices,
 #            and uploads the tests' binary for AppVeyor's certification run (decision 75)
 #   sign     the only job that can request the Azure token; signs, verifies the signature and
 #            packages the exe as data, never running it
 #   verify   read-only; runs the signed exe and checks the sums
-#   publish  writes the draft release; no Azure access, and runs nothing it downloads
-# sign, verify and publish run only in the owner's repository for a tag or main. The owner is
-# checked by immutable id, so the gate survives an account rename.
+#   media    read-only; SQL Server's files into GitHub's cache for certify (sql-media.yml)
+#   certify  read-only; the signed exe and the tests against eight SQL Server builds
+#            (certify.yml, decisions 108 to 112)
+#   publish  writes the draft release; no Azure access, runs nothing it downloads, and takes
+#            only the files sign made, by the hashes sign handed over
+# All but build run only in the owner's repository for a tag or main. The owner is checked by
+# immutable id, so the gate survives an account rename.
 name: Release
 
 on:
@@ -25,6 +29,10 @@ on:
 
 permissions:
   contents: read
+
+# Only media writes the cache and only certify reads it: a cache entry can hold any file of the
+# workspace, so a job that runs build output must not be able to make one (R99).
+cache-mode: none
 
 concurrency:
   group: release-${{ github.ref }}
@@ -39,6 +47,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       build: ${{ steps.version.outputs.build }}
       prerelease: ${{ steps.version.outputs.prerelease }}
+      tests-digest: ${{ steps.tests.outputs.digest }}
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -90,8 +99,11 @@ jobs:
     # The process and live tests' binary, built by Check alongside the exe with the same
     # version, for a release certification run on AppVeyor against the signed exe (decision
     # 75, scripts/appveyor-live.ps1). A workflow artifact, never a release asset. --no-run
-    # builds nothing here; it names the file Check built.
+    # builds nothing here; it names the file Check built. Its hash goes to certify as an output,
+    # and to this log for whoever checks AppVeyor's download: an artifact can be replaced
+    # later in the run (R100).
     - name: Stage tests
+      id: tests
       shell: pwsh
       run: |
         $bin = @(cargo test --locked --release --test cli --no-run --message-format=json |
@@ -101,6 +113,9 @@ jobs:
         if ($bin.Count -ne 1) { throw "expected one test binary, found: $($bin -join ', ')" }
         New-Item -ItemType Directory -Force tests-bin | Out-Null
         Copy-Item $bin[0] tests-bin/sqlh-live-tests.exe
+        $digest = (Get-FileHash tests-bin/sqlh-live-tests.exe -Algorithm SHA256).Hash.ToLower()
+        "digest=$digest" >> $env:GITHUB_OUTPUT
+        "$digest  sqlh-live-tests.exe"
 
     - name: Upload tests
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -138,6 +153,8 @@ jobs:
     # Signing is restricted to this repository's release environment and the owner-id gate
     # above. The environment limits eligible refs to main and version tags.
     environment: release
+    outputs:
+      digests: ${{ steps.package.outputs.digests }}
     permissions:
       contents: read
       id-token: write # the federated credential for Azure Artifact Signing
@@ -182,7 +199,11 @@ jobs:
         & $signtool.FullName verify /pa /v build/sqlh.exe
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+    # `digests` goes to certify and publish through the run itself, not an artifact: the jobs
+    # between run the build's code, and an artifact could be replaced from one. The log keeps
+    # it too, for whoever checks AppVeyor's download and the draft (R100).
     - name: Package
+      id: package
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force dist | Out-Null
@@ -192,7 +213,11 @@ jobs:
         Get-ChildItem dist -File | ForEach-Object {
           "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
         } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
-        Get-Content dist/SHA256SUMS.txt
+        $digests = Get-ChildItem dist -File | ForEach-Object {
+          "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+        }
+        "digests=$($digests -join ';')" >> $env:GITHUB_OUTPUT
+        $digests
 
     - name: Upload signed
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -242,14 +267,39 @@ jobs:
           throw "the signed exe's properties say $($info.ProductVersion) ($numbers), not $env:SQLH_VERSION ($expected)"
         }
 
+  # Nothing waits for it: it needs only the pinned table, and has the length of the build to
+  # finish in. sign's condition, since nothing else is certified.
+  media:
+    if: github.repository_owner_id == '6507651' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+    cache-mode: write
+    uses: ./.github/workflows/sql-media.yml
+
+  # For one release AppVeyor still decides (decision 108). After it, `decides` becomes true and
+  # publish needs this job too (decision 112).
+  certify:
+    needs: [build, sign, verify]
+    permissions:
+      contents: read
+    cache-mode: read
+    uses: ./.github/workflows/certify.yml
+    with:
+      version: ${{ needs.build.outputs.version }}
+      commit: ${{ github.sha }}
+      digests: ${{ needs.sign.outputs.digests }}
+      tests-digest: ${{ needs.build.outputs.tests-digest }}
+      decides: false
+
   publish:
-    needs: [build, verify]
+    needs: [build, sign, verify]
     runs-on: windows-latest
     permissions:
       contents: write # the draft release
     env:
       SQLH_VERSION: ${{ needs.build.outputs.version }}
       PRERELEASE: ${{ needs.build.outputs.prerelease }}
+      DIGESTS: ${{ needs.sign.outputs.digests }}
 
     steps:
     - name: Download signed
@@ -258,7 +308,24 @@ jobs:
         name: sqlh-${{ env.SQLH_VERSION }}
         path: dist
 
-    # A draft: nothing is public until the owner reviews and publishes it.
+    # Exactly the files sign made: none changed, missing, added or renamed since. Ordinal sets,
+    # because PowerShell's own comparisons ignore a zero-width character in a name (R103).
+    - name: Check digests
+      shell: pwsh
+      run: |
+        $expected = [Collections.Generic.HashSet[string]]::new([string[]]($env:DIGESTS -split ';'), [StringComparer]::Ordinal)
+        if ($expected.Count -ne 3) { throw "sign handed over $($expected.Count) digests, not 3: $env:DIGESTS" }
+        $dist = (Resolve-Path dist).Path
+        $found = @(Get-ChildItem $dist -Recurse -File -Force | ForEach-Object {
+          "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower())  $([IO.Path]::GetRelativePath($dist, $_.FullName))"
+        })
+        if ($found.Count -ne 3 -or -not $expected.SetEquals([string[]]$found)) {
+          throw "not what sign made: $($found -join '; '), expected $($expected -join '; ')"
+        }
+        $found
+
+    # A draft: nothing is public until the owner reviews and publishes it. It takes the files by
+    # the names just checked, not whatever the folder holds.
     - name: Draft release
       shell: pwsh
       env:
@@ -268,5 +335,6 @@ jobs:
       run: |
         $flags = @('--draft', '--generate-notes', '--title', "sqlh $env:SQLH_VERSION")
         if ($env:PRERELEASE -eq 'true') { $flags += @('--prerelease', '--target', $env:SHA) }
-        gh release create "v$env:SQLH_VERSION" @flags (Get-ChildItem dist -File).FullName
+        $files = $env:DIGESTS -split ';' | ForEach-Object { "dist/$(($_ -split '  ', 2)[1])" }
+        gh release create "v$env:SQLH_VERSION" @flags @files
         if ($LASTEXITCODE) { exit $LASTEXITCODE }

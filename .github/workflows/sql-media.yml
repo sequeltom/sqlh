@@ -1,0 +1,55 @@
+# SQL Server's files for certify.yml's jobs, in GitHub's cache (decision 111; docs/PLAN.md §4,
+# Release certification on GitHub Actions, Caching): one entry per version, which its two
+# installs share, and which a tag's release run finds if the dispatch on main left it.
+#
+# The cache is only a copy. install-sqlserver.ps1 checks each file's hash whenever it uses it,
+# and downloads what is missing or wrong, so a failure here fails nothing: it is annotated, and
+# certify.yml's jobs download for themselves.
+name: SQL Server media
+
+on:
+  workflow_call:
+
+jobs:
+  media:
+    name: SQL Server ${{ matrix.sql }}
+    # Windows, because 2025's files come through Microsoft's downloader.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    # The one job that writes the cache: it runs this repository's script and Microsoft's
+    # downloader, never anything a build made (R99).
+    cache-mode: write
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        sql: ['2017', '2019', '2022', '2025']
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
+
+    # The key holds the script as well as the table: a change to how it lays out the folder
+    # would otherwise find an old entry forever and download beside it.
+    - name: Look for the files
+      id: cached
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: sql-media
+        key: sqlserver-${{ matrix.sql }}-${{ hashFiles('scripts/install-sqlserver.ps1', 'scripts/sqlserver-builds.psd1') }}
+        lookup-only: true
+
+    - name: Download
+      if: steps.cached.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        SQL: ${{ matrix.sql }}
+      run: ./scripts/install-sqlserver.ps1 -Version $env:SQL -Level current -MediaFolder sql-media -DownloadOnly
+
+    - name: Keep
+      if: steps.cached.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: sql-media
+        key: ${{ steps.cached.outputs.cache-primary-key }}
