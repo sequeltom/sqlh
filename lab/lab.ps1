@@ -5,7 +5,7 @@
     removed. Run by hand, after `az login`; never part of a build or a release.
 
 .DESCRIPTION
-        lab/lab.ps1 run host2019              # up, test and down; about an hour, about $0.25
+        lab/lab.ps1 run host2019              # up, test and down; about 20 minutes, about $0.10
         lab/lab.ps1 up|test|down host2019     # one of them
 
     Everything it makes is in the resource group sqlh-lab, which is empty between runs and costs
