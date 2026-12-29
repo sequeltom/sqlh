@@ -86,6 +86,7 @@ try {
     Expect 'run' (Run 'run') 'ok'
     Expect 'run, events' $events (@($up) + $test + $down)
     Expect 'run, left behind here' @(Get-ChildItem $Root -Recurse -File | ForEach-Object Name) 'tests.log'
+    Expect 'run, what was sent' @($shown -like '*  sqlh.exe') "$((Get-FileHash -InputStream ([IO.MemoryStream]::new([byte[]][char[]]'exe'))).Hash.ToLower())  sqlh.exe"
     Expect 'the first run ever' (Run 'run' { $azure.Exists = $false; $azure.Budget = '' }) 'ok'
     Expect 'the first run ever, events' @($events)[0..2] @('group sqlh-lab eastus2', 'budget', $up)
     Expect 'a budget that failed before' (Run 'up' { $azure.Budget = 'Failed' }) 'ok'
@@ -139,11 +140,13 @@ try {
     Expect 'values arrive whole' (Invoke-Guest 'm' 'a.ps1' @{ One = "it's `$x & `"q`"" } 6>&1 | ForEach-Object { "$_" }) "[it's `$x & `"q`"][]"
     Expect 'a throw' $(try { Invoke-Guest 'm' 'a.ps1' @{ Two = 'x' } 6>$null; 'ok' } catch { "$_" }) "a.ps1 on m: two`nlines"
 
-    # run-tests.ps1's own runner, in the same: exit codes kept, stderr in the log and no error.
+    # run-tests.ps1's own runner, in the same: exit codes kept, stderr in the log and no error,
+    # and a test run needs a passed test of its own, not an earlier one's.
     $runTests = Join-Path $PSScriptRoot 'guest/run-tests.ps1'
     $ast = [Management.Automation.Language.Parser]::ParseFile($runTests, [ref]$null, [ref]$null)
     $runner = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Logged' }, $true).Extent.Text
     [IO.File]::WriteAllText("$Guest/a b.cmd", "@echo out %1`r`n@echo err 1>&2`r`n@exit /b %2`r`n")
+    [IO.File]::WriteAllText("$Guest/t.cmd", "@echo test result: %1. %2 passed; 0 failed`r`n@exit /b %3`r`n")
     [IO.File]::WriteAllText("$Guest/b.ps1", @"
 param([string]`$At)
 `$ErrorActionPreference = 'Stop'
@@ -152,10 +155,14 @@ param([string]`$At)
 $runner
 Invoke-Logged 'good' "```"`$At\a b.cmd```" one 0"
 Invoke-Logged 'bad' "```"`$At\a b.cmd```" two 3"
+Invoke-Logged 'some' "```"`$At\t.cmd```" ok 94 0" -Tests
+Invoke-Logged 'none' "```"`$At\t.cmd```" ok 0 0" -Tests
+Invoke-Logged 'one' "```"`$At\t.cmd```" FAILED 93 101" -Tests
 "failed: `$(`$failed -join ', ')"
 "@)
-    Expect 'the runner' (Invoke-Guest 'm' 'b.ps1' @{ At = $Guest } 6>&1 | ForEach-Object { "$_" }) "good: exit 0`nbad: exit 3`nfailed: bad"
-    Expect 'its log' @(Get-Content "$Guest/log 1" | ForEach-Object Trim) @('== good', 'out one', 'err', '== bad', 'out two', 'err')
+    Expect 'the runner' (Invoke-Guest 'm' 'b.ps1' @{ At = $Guest } 6>&1 | ForEach-Object { "$_" }) "good: exit 0`nbad: exit 3`nsome: exit 0`nnone: exit 0, but no test ran`none: exit 101`nfailed: bad, none, one"
+    Expect 'its log' @(Get-Content "$Guest/log 1" | ForEach-Object Trim) @('== good', 'out one', 'err', '== bad', 'out two', 'err'
+        '== some', 'test result: ok. 94 passed; 0 failed', '== none', 'test result: ok. 0 passed; 0 failed', '== one', 'test result: FAILED. 93 passed; 0 failed')
 }
 finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
 

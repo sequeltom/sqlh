@@ -29,20 +29,24 @@ $env:SQLH_TEST_PROFILE = 'lab'
 Set-Location "$lab\source"
 
 # cmd redirects: in 5.1 a program's stderr would otherwise become an error and end the script.
-# 5.1 puts the outer quotes that /s takes off around the line itself.
-function Invoke-Logged([string]$Name, [string]$Line) {
+# 5.1 puts the outer quotes that /s takes off around the line itself. With -Tests it also needs
+# a test to have passed: a filter that matches nothing exits 0 (R102).
+function Invoke-Logged([string]$Name, [string]$Line, [switch]$Tests) {
     Add-Content $out "== $Name"
+    $before = @(Get-Content $out).Count
     cmd.exe /d /s /c "$Line >> `"$out`" 2>&1"
     $code = $LASTEXITCODE
-    "${Name}: exit $code"
-    if ($code) { $failed.Add($Name) }
+    $none = $Tests -and -not $code -and
+        -not (Get-Content $out | Select-Object -Skip $before | Select-String '^test result: ok\. [1-9]\d* passed;')
+    "${Name}: exit $code$(if ($none) { ', but no test ran' })"
+    if ($code -or $none) { $failed.Add($Name) }
 }
 
 # An object, since a function can add to it whatever scope lab.ps1 runs this in.
 $failed = New-Object Collections.Generic.List[string]
 try {
     Invoke-Logged 'version' "`"$exe`" --version"
-    Invoke-Logged 'process tests' "`"$tests`""
+    Invoke-Logged 'process tests' "`"$tests`"" -Tests
     [IO.File]::WriteAllText("$env:USERPROFILE\.sqlh\profiles.toml", "[profiles.lab]`n" +
         "server = `"$env:COMPUTERNAME`"`n" +
         "auth = `"windows`"`n" +
@@ -51,7 +55,7 @@ try {
     Invoke-Logged 'connect' "`"$exe`" --profile lab info"
     Invoke-Logged 'scratch database' "`"$exe`" --profile lab --allow-write -i tests\fixtures\sqlh_test.sql"
     if ($failed -notcontains 'connect' -and $failed -notcontains 'scratch database') {
-        Invoke-Logged 'live tests' "`"$tests`" --ignored live"
+        Invoke-Logged 'live tests' "`"$tests`" --ignored live" -Tests
     }
 }
 finally {

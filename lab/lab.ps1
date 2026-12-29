@@ -186,6 +186,8 @@ function Test-Lab([string]$Scenario, [string]$RunId) {
     try {
         Write-Step "the files to send$(if ($RunId) { ", from release run $RunId" } else { ', built here' })"
         $commit = Save-Binaries $RunId $payload
+        # To hold against what a release run's build and sign jobs logged (R100).
+        Get-ChildItem $payload -Filter *.exe | ForEach-Object { Write-Host "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }
         Save-Source $commit (Join-Path $payload 'source')
         $zip = Join-Path $results 'payload.zip'
         Compress-Archive (Join-Path $payload '*') $zip
