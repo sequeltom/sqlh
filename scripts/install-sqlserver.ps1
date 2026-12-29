@@ -174,10 +174,11 @@ function Get-File([string]$Url, [string]$Path, [string]$Sha256, [string]$Work) {
 
 # Leaves only $Names in a kept folder, hidden files included: the unpacker runs from one of
 # them, and setup takes any update it finds in the other. A cache may have carried more (R99),
-# or an earlier table's files.
+# or an earlier table's files. Ordinal, so that a name that only looks the same goes, but in
+# any case, as Windows opens it: a file just checked under another case must stay (R107).
 function Remove-Others([string]$Folder, [string[]]$Names) {
     Get-ChildItem -LiteralPath $Folder -Force |
-        Where-Object { $file = $_; -not @($Names | Where-Object { [string]::Equals($_, $file.Name) }) } |
+        Where-Object { $file = $_; -not @($Names | Where-Object { [string]::Equals($_, $file.Name, 'OrdinalIgnoreCase') }) } |
         Remove-Item -Recurse -Force
 }
 

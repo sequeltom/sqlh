@@ -38,10 +38,12 @@ $fakeTests = {
 }
 
 $dist = Join-Path ([IO.Path]::GetTempPath()) "certify-tests-$PID"
-$testsFile = "$dist.tests.exe"
+$testsFile = "$dist-tests\sqlh-live-tests.exe"
 function Write-Dist {
     Remove-Item -LiteralPath $dist -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory $dist | Out-Null
+    Remove-Item -LiteralPath (Split-Path $testsFile) -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory (Split-Path $testsFile) | Out-Null
     [IO.File]::WriteAllText($testsFile, 'tests')
     [IO.File]::WriteAllText("$dist\sqlh.exe", 'exe')
     [IO.File]::WriteAllText("$dist\sqlh.zip", 'zip')
@@ -72,7 +74,7 @@ function Run([scriptblock]$Change = {}) {
 $whole = 'version', 'process tests', 'install 2022 first SQL2022 media', 'live SQL2022 1.2.3.4 sqlh.exe profiles.toml'
 $timed = 'timed: exe, process tests, install, live tests'
 $diagnose = "advice: A test failed: a finding to diagnose. Don't rerun it until it passes."
-$stop = "advice: The files aren't this release's, and no test was run. Find out why before anything else."
+$stop = "advice: The release's files could not be verified, and no test was run. Find out why before anything else."
 
 try {
     Expect 'all well' (Run) @('advice: ', $timed)
@@ -99,6 +101,8 @@ try {
         # Replaced as a whole, sums and all, with files that agree with each other.
         @{ Case = 'another package'; Change = { $d = $fake.Digests; [IO.File]::WriteAllText("$dist\sqlh.exe", 'other'); Write-Sums; $fake.Digests = $d }; Text = "the files aren't the ones sign made: *" }
         @{ Case = 'other tests'; Change = { [IO.File]::WriteAllText($testsFile, 'other') }; Text = "the tests aren't the ones build made: *" }
+        @{ Case = 'a file beside the tests'; Change = { [IO.File]::WriteAllText("$(Split-Path $testsFile)\version.dll", 'dll'); (Get-Item "$(Split-Path $testsFile)\version.dll").Attributes = 'Hidden' }; Text = "the tests aren't the ones build made: *" }
+        @{ Case = 'a folder beside the tests'; Change = { New-Item -ItemType Directory "$(Split-Path $testsFile)\more" | Out-Null; [IO.File]::WriteAllText("$(Split-Path $testsFile)\more\a.dll", 'dll') }; Text = "the tests aren't the ones build made: *" }
         @{ Case = 'no hashes for the exe'; Change = { $fake.Digests = '' }; Text = 'no hashes were handed over for the exe and the tests' }
         @{ Case = 'no hash for the tests'; Change = { $fake.TestsDigest = '' }; Text = 'no hashes were handed over for the exe and the tests' }
         @{ Case = 'an extra file'; Change = { [IO.File]::WriteAllText("$dist\more.exe", 'more') }; Text = "the files aren't the ones sign made: *" }
@@ -119,7 +123,7 @@ try {
     Expect 'another version' (Run { $fake.Reported = 'sqlh 1.2.3-dev.40 (mssql-tds 0.5.0)' })[0] "exe: exe: the exe reports 'sqlh 1.2.3-dev.40 (mssql-tds 0.5.0)', not 1.2.3-dev.4"
     Expect 'another version, events' $events @('version')
 }
-finally { Remove-Item -LiteralPath $dist, $testsFile -Recurse -Force -ErrorAction SilentlyContinue }
+finally { Remove-Item -LiteralPath $dist, (Split-Path $testsFile) -Recurse -Force -ErrorAction SilentlyContinue }
 
 if ($wrong.Count) {
     Write-Host ($wrong -join "`n") -ForegroundColor Red

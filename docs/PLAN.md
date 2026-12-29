@@ -463,13 +463,13 @@ Neither covers, as now: Kerberos in a domain, a real network, an AG route, Smart
 
 **Steps, each on the owner's word.**
 1. **Trial (S): done 2026-12-27, results below.** A branch with a temporary workflow that runs on a push to that branch, using release run 25's signed exe and tests (kept until 2027-01-26; only PLAN.md has changed since), so no release run and no change to a release workflow. It needs `actions: read`. It answers: do all 8 install, how long, does the `LoginMode` step work, do the 125 process and 94 live tests pass, and do downloads hold up over three runs. It needs a push.
-2. **Build (M): done and run 2026-12-28 (First real run, below).** The install script, `certify.yml`, `sql-media.yml`, `certify-run.yml`, `certify.ps1` with mocked tests in `check.ps1`, and the digests from `sign` to `publish`. The workflows pass actionlint 1.7.12, and their inline scripts ran against real runs and files. Not shown yet: `release.yml`'s own part (the call, `media` beside the build, the digests through a real `publish`), which needs a release run on `main`, and a tag's run finding the cache of the dispatch. The external review is done and its findings are fixed (below); a second real run is done (below), and the reviewer's check of the fixes comes before the merge.
+2. **Build (M): done and run 2026-12-28 (First real run, below).** The install script, `certify.yml`, `sql-media.yml`, `certify-run.yml`, `certify.ps1` with mocked tests in `check.ps1`, and the digests from `sign` to `publish`. The workflows pass actionlint 1.7.12, and their inline scripts ran against real runs and files. Not shown yet: `release.yml`'s own part (the call, `media` beside the build, the digests through a real `publish`), which needs a release run on `main`, and a tag's run finding the cache of the dispatch. The external review is done and its findings are fixed (below); a second real run is done (below), and the reviewer has verified the fixes (below).
 3. **Side by side, one release.** Both on the dispatch and on the tag. AppVeyor still decides; `publish` doesn't wait yet, and `release.yml` passes `decides: false`, so a failed certification job doesn't fail the run: `appveyor-live.ps1` takes only a release run that succeeded. So read the eight jobs themselves, each one's Certify step, builds and counts; the run's color doesn't tell. Every difference is explained. For each of the two runs, once the whole run has ended (a draft appearing is too early, and until a tag's run ends AppVeyor takes the dispatch's):
    - start AppVeyor, and check that its log names that run's number;
    - check that the artifact ids, digests and file hashes AppVeyor's log gives are the ones the `build` and `sign` jobs' logs give (R100);
    - check that the draft's three files have the hashes `sign`'s log gives.
 
-   Record the comparison here.
+   Do this for each AppVeyor job, and for the attempt of `build` and `sign` that made the files. A missing or different value holds the release. Keep the first logs if a job is rerun. Record the comparison here.
 4. **Switch.** `publish` waits for `certify`, and `decides` becomes `true`. Move the shared functions and their mocked tests out of `appveyor-live.ps1` first, then remove it and `appveyor.yml`; update `check.ps1`'s step, AGENTS.md, the comments in `release.yml` and `tests/cli.rs`, and decision 75. The owner removes the AppVeyor project and revokes its GitHub token.
 
 **Stop if** the trial shows installs or downloads failing often enough to hold up releases, or a live test that can't pass on a runner for reasons that aren't sqlh's. Then AppVeyor stays, and only 2017 is worth adding on Actions.
@@ -501,6 +501,14 @@ Neither covers, as now: Kerberos in a domain, a real network, an AG route, Smart
 - **R100:** all eight jobs printed the same four file hashes, marked as unchecked because the run is an earlier one.
 - **R101:** each server named its instance and the table's build before the first write.
 - **R105:** the failed job said a test failed and not to rerun it.
+
+**Fix verification (2026-12-28).** By the same reviewer, of `c0a282c..ea3c85b`: PR #43 may merge, and the hold on the next release is lifted, with AppVeyor deciding and step 3's comparison made for both the dispatch and the tag run. R99 through R105 are closed, no P1. It read the second run's logs itself, replayed the failed job's output against the fixed test, which takes it, and matched run 25's artifact ids and hashes between its upload logs and all eight jobs. Two new findings, both fixed the same day and self-verified, first in the next brief:
+
+- **R106 (P2 before the switch), only one file of the tests' artifact was checked:** `certify.ps1` took the test binary's hash and ignored anything beside it, where Windows also looks for DLLs. The folder must now hold that one file and nothing else, hidden and nested files included. It didn't hold the side-by-side release, where step 3 compares the whole artifact's digest.
+- **R107 (P3), a good kept file could be deleted:** Windows opens a file under another case, so `install-sqlserver.ps1` could check one, skip its download, and then remove it as unknown. Names now match in any case, still ordinally. Only a media folder kept by hand could have it.
+- The advice after a failed check of the files now says that they could not be verified, since a missing hash proves no more.
+
+Checked with `scripts/check.ps1` and four deliberate breaks, all caught by the mocked tests. The script's change also gives the cache a new key.
 
 **Trial results (2026-12-27).** Run 52185498013, on the temporary branch `trial-actions-certification` (`6045c38`: `certify-trial.yml`, `certify-trial.ps1`; not for `main`), with release run 25's signed exe and tests. Three rounds of the 8 jobs: 8, 7 and 8 passed. The one failure is a test's assumption, not sqlh or the installs (below).
 

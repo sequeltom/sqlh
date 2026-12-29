@@ -223,6 +223,12 @@ try {
     Expect 'a damaged copy' (Run '2022' 'current' -MediaFolder $keep) 'SQLX 16.0.2.2 True'
     Expect 'a damaged copy, events' @($events -match '^(get|warn) ') @('warn the kept M22.box has another SHA-256: downloading it', 'get M22.box')
     Expect 'only what the table names' @(Get-ChildItem "$keep\2022\media", "$keep\2022\update" -Force | ForEach-Object Name | Sort-Object) @('M22.box', 'M22.exe', 'u22.exe')
+    # Windows finds a kept file under another case, so it is used and must not go (R107).
+    Rename-Item "$keep\2022\media\M22.box" 'm22.BOX'
+    Rename-Item "$keep\2022\update\u22.exe" 'U22.exe'
+    Expect 'another case' (Run '2022' 'current' -MediaFolder $keep) 'SQLX 16.0.2.2 True'
+    Expect 'another case, gets' (& $got) @()
+    Expect 'another case, stays' @(Get-ChildItem "$keep\2022\media", "$keep\2022\update" -Force | ForEach-Object Name | Sort-Object) @('m22.BOX', 'M22.exe', 'U22.exe')
     Remove-Item "$keep\2022\media\M22.box"
     [void](Run '2022' 'current' { $fake.Tampered = 'M22.box' } -MediaFolder $keep)
     Expect 'a wrong download is not kept' (Test-Path "$keep\2022\media\M22.box") $false

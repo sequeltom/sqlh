@@ -82,13 +82,14 @@ function Get-Digests([string]$Folder, [string]$Except) {
 function Assert-Release([string]$Dist, [string]$Version, [string]$TestsFile, [string]$Digests, [string]$TestsDigest, [bool]$EarlierRun) {
     $exe = Join-Path $Dist 'sqlh.exe'
     $there = Get-Digests $Dist
-    $testsHash = (Get-FileHash -LiteralPath $TestsFile -Algorithm SHA256).Hash.ToLowerInvariant()
-    Write-Host "$($there -join "`n")`n$testsHash  $(Split-Path $TestsFile -Leaf)"
+    # The folder, not the file: Windows also loads DLLs from beside a program (R106).
+    $tests = Get-Digests (Split-Path $TestsFile)
+    Write-Host (($there + $tests) -join "`n")
     if ($EarlierRun) { Write-Host 'an earlier run: these are the files GitHub holds for it now, not checked against its logs' }
     else {
         if (-not $Digests -or -not $TestsDigest) { throw 'no hashes were handed over for the exe and the tests' }
         if (-not (Test-SameLines ($Digests -split ';') $there)) { throw "the files aren't the ones sign made: $Digests" }
-        if (-not [string]::Equals($testsHash, $TestsDigest)) { throw "the tests aren't the ones build made: $TestsDigest" }
+        if (-not (Test-SameLines "$TestsDigest  $(Split-Path $TestsFile -Leaf)" $tests)) { throw "the tests aren't the ones build made: $TestsDigest" }
     }
     $signature = Get-AuthenticodeSignature $exe
     $signer = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { 'nobody' }
@@ -153,7 +154,7 @@ function Invoke-Certification([string]$Sql, [string]$Level, [string]$Version, [s
 }
 
 function Get-Advice([string[]]$Kinds) {
-    if ($Kinds -contains 'exe') { return "The files aren't this release's, and no test was run. Find out why before anything else." }
+    if ($Kinds -contains 'exe') { return "The release's files could not be verified, and no test was run. Find out why before anything else." }
     if ($Kinds -contains 'tests') { return "A test failed: a finding to diagnose. Don't rerun it until it passes." }
     if ($Kinds -contains 'install') { return 'The process tests passed, but SQL Server could not be made ready, so no live test ran. This job may be rerun.' }
 }
