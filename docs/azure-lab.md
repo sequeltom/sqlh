@@ -1,6 +1,6 @@
 # The Azure lab: special checks on machines built from code
 
-**Status: proposed 2026-12-28, nothing built.** Asked for by the owner with decision 113: the machines for special checks should come from Bicep or something as reproducible, not from what an earlier run left deallocated, and should grow to domains, availability groups and perhaps clusters. These are manual runs, never part of a build or a release run (that is certification, PLAN.md §4, Release certification on GitHub Actions).
+**Status: proposed 2026-12-28; step 1 approved, built (`lab/`) and run on Azure the same day (first run, §5).** Asked for by the owner with decision 113: the machines for special checks should come from Bicep or something as reproducible, not from what an earlier run left deallocated, and should grow to domains, availability groups and perhaps clusters. These are manual runs, never part of a build or a release run (that is certification, PLAN.md §4, Release certification on GitHub Actions).
 
 ## 1. Today
 
@@ -11,13 +11,16 @@
 ## 2. Shape
 
 - **One command, one scenario at a time:** `lab/lab.ps1 up|test|down|run <scenario>`; `run` is all three, with `down` in a `finally`. Nothing outlives a run, unless `-Keep` is given to look at a failure.
-- **Bicep makes the machines** (`lab/main.bicep` and a module each for the network, a Windows VM, a SQL Server VM): what exists is readable, reviewable and the same each time. Images and sizes are parameters with pinned defaults.
+- **Bicep makes the machines** (`lab/main.bicep` and a module each for the network, a VM and the storage account; a SQL Server machine is a VM with another image): what exists is readable, reviewable and the same each time. Images and sizes are parameters with pinned defaults.
 - **PowerShell sets them up inside** (`lab/guest/*.ps1`: domain, join, certificate, cluster, availability group), sent through Run Command in order by `lab.ps1`. Not in Bicep, because most of these steps restart a machine and wait for it; not the DSC extension, which Azure retires on 2028-03-31. The domain promotion, offline join, exe copy and Kerberos table already work in the old scripts and move here.
 - **One resource group, `sqlh-lab`, empty between runs.** Each run is a deployment stack, deleted with everything it made; `down` then fails if the group still holds anything. An empty group costs nothing.
-- **Private by default:** no public IP, no RDP, nothing listening to the internet. Everything goes through Run Command. `-AllowFrom <ip>` opens 1433 to one address for the check over a real network from the owner's PC, which `sqlh-check` serves today.
-- **Passwords:** random for each run, held in memory, passed as secure parameters, never shown or stored, and gone with the machines. No password of the owner's is involved.
+- **Private by default:** no public IP, no RDP, and a subnet with no way out. Everything runs through Run Command, as SYSTEM. `-AllowFrom <ip>` is to open 1433 to one address for the check over a real network from the owner's PC, which `sqlh-check` serves today; not built, it comes with `domain`.
+- **Files go through a storage account that lives as long as the run:** the exe, the tests and the files they read go in, the whole test log comes out. Run Command returns only its last 4 KB and would take the exe in pieces; a private subnet still reaches storage in its own region (Microsoft's default outbound access page). The account has a public endpoint, but no public access: `lab.ps1` uses its key and gives the machine a token for three hours.
+- **Passwords:** the machines' own is made up by Azure for each run (`newGuid()` as the secure parameter's default), so it is never on the owner's PC, and nothing reads it. A later scenario that needs to know one makes it the same way or on the machine. No password of the owner's is involved.
 - **In this public repository, so nothing private goes in:** no subscription id, address or DNS label in the files or the output.
-- **Against forgetting one:** auto-shutdown on every VM, and a budget alert to the owner on the group.
+- **Against forgetting one:** every VM turns itself off four hours after `up`, and the group has a budget, $10 a month, that mails the subscription's owner at half and at all of it.
+- **It removes only what it made:** `up` and `run` refuse a group that holds anything, before making or removing anything, so machines kept with `-Keep` are safe from the next run.
+- **What is tested:** this checkout, built, or with `-RunId` a release run's signed exe and tests with the files of its commit.
 
 ## 3. Scenarios
 
@@ -39,7 +42,7 @@ List prices in East US 2, 2026-12-28: a `Standard_D2as_v4` Windows VM $0.188 an 
 
 | Scenario | An hour | A run (hours are estimates) |
 |---|---|---|
-| `host2019`, `appcontrol` | about $0.21 | 1 h: about $0.25 |
+| `host2019`, `appcontrol` | about $0.21 | `host2019` took 21 min: about $0.10; `appcontrol` 1 h: about $0.25 |
 | `domain` | about $0.64 | 1.5 h: about $1 |
 | `ag`, `fci` | about $0.85 | 2 h: about $2 |
 
@@ -47,7 +50,7 @@ Between runs: nothing. The subscription allows 10 cores in the region, which is 
 
 ## 5. Steps, each on the owner's word
 
-1. **`lab.ps1`, the Bicep files and `host2019`** (M). The smallest scenario proves building, testing and removing. Bicep's linter and the script's logic run in `check.ps1`, mocked, with no Azure sign-in.
+1. **`lab.ps1`, the Bicep files and `host2019`** (M). The smallest scenario proves building, testing and removing. Bicep's linter and the script's logic run in `check.ps1`, mocked, with no Azure sign-in. **Built 2026-12-28.** Shown so far: the templates build with no warning (Bicep 0.50.24), 14 deliberate breaks are caught by the mocked tests, the wrapper and the test runner work in real Windows PowerShell 5.1, and release run 25's files download and unpack. **First run on Azure, 2026-12-28:** `lab.ps1 run host2019 -RunId 52170086806` (release run 25's signed exe, 0.3.0-dev.25), from the owner's PC, one run, exit 0 in 21 minutes: the machine up in 3, SQL Server readied in 5, the tests in 5 (125 process tests in 155 s and 94 live tests in 107 s, as SYSTEM, NTLM over TCP), down in 7. Windows Server 2019 Datacenter, SQL Server 2019 build 15.0.4455.2. Run Command answered from the private subnet. Afterward the group held no resource and no stack, only its budget. This is the first time sqlh's tests ran on Windows Server 2019 outside AppVeyor. **Since then, not run on Azure:** a test stage also needs a passed test, not only exit 0, and `test` prints the SHA-256 of the exe and the tests it sends, to hold against a release run's logs (R102 and R100, PLAN.md §4, Release certification on GitHub Actions).
 2. **`domain`** (M), from the old scripts. Accepted when its Kerberos and TLS tables match `sqlh-check`'s recorded results. **Then the owner deletes `sqlh-check`**, which ends the $25 a month.
 3. **`ag`** (L).
 4. **A button on GitHub** (S): a manual workflow that runs one scenario, in an environment that waits for the owner's approval, signed in to Azure without a stored secret (OIDC, as code signing is) by an identity that can touch only `sqlh-lab`. After the scenarios work from the owner's PC, since a failure is far easier to look at there.
@@ -58,7 +61,7 @@ Between runs: nothing. The subscription allows 10 cores in the region, which is 
 - **Time to build:** a domain took about 25 to 30 minutes by the old scripts' own estimates, an availability group more. Accepted for a manual check; ready-made images would be faster and are the kind of leftover state this replaces.
 - **Restarts and waits** are where such scripts fail. Each step checks its result before the next, and `-Keep` leaves the machines for a look.
 - **Images move:** a pinned image version can be withdrawn. `lab.ps1` then says so, and the pin is raised on purpose.
-- **No internet from a private subnet:** nothing in a run may need a download inside a VM. The SQL Server images come with SQL Server; the exe and tests are sent.
+- **No internet from a private subnet:** nothing in a run may need a download inside a VM. Microsoft says Run Command needs port 443 to Azure's public addresses to return its results; same-region storage was enough in the first run. If that changes, the subnet needs a NAT gateway. The SQL Server images come with SQL Server; the exe and tests are sent.
 
 ## 7. Sources (read 2026-12-28)
 
