@@ -4599,6 +4599,134 @@ fn read_uncommitted_with_writes_is_a_usage_error() {
     );
 }
 
+// Decision 24: --snapshot is for read-only runs too, and is one isolation level with
+// --read-uncommitted. The flag decides over a profile that has the other level saved.
+#[test]
+fn snapshot_with_writes_or_dirty_reads_is_a_usage_error() {
+    let refused = |r: &Run, start: &str| {
+        assert_eq!(r.code, 3, "{}", r.stdout);
+        let line = error_line(r);
+        assert!(line.starts_with(&format!("-- error: {start}")), "{line}");
+        assert!(
+            last_line(&r.stdout).starts_with("-- failed (exit 3): usage error"),
+            "{}",
+            r.stdout
+        );
+    };
+    let dead = |flags: &[&str]| {
+        let mut args = DEAD.to_vec();
+        args.extend(flags);
+        args.extend(["-Q", "SELECT 1"]);
+        sqlh_args(&args)
+    };
+    refused(
+        &dead(&["--snapshot", "--allow-write"]),
+        "--snapshot applies to read-only runs, not with --allow-write. Start the SQL with SET \
+         TRANSACTION ISOLATION LEVEL SNAPSHOT instead",
+    );
+    refused(
+        &dead(&["--snapshot", "--read-uncommitted"]),
+        "--snapshot can't be used with --read-uncommitted: a run reads under one isolation \
+         level. Drop one of the two",
+    );
+    refused(
+        &dead(&["--snapshot=sometimes"]),
+        "--snapshot=sometimes: expected true or false",
+    );
+    for flags in [
+        &["--snapshot"][..],
+        &["--snapshot=false", "--allow-write"],
+        &["--snapshot", "--read-uncommitted=false"],
+        &["--snapshot=false", "--read-uncommitted"],
+        &["--snapshot", "--check"],
+    ] {
+        assert_reached_connect(&dead(flags), &format!("{flags:?}"));
+    }
+
+    let config = scratch("snapshot_profiles").join("profiles.toml");
+    let base = "server = \"127.0.0.1,1\"\nauth = \"windows\"\nlogin_timeout = 1\n";
+    fs::write(
+        &config,
+        format!(
+            "[profiles.snap]\n{base}snapshot = true\n\
+             [profiles.dirty]\n{base}read_uncommitted = true\n\
+             [profiles.both]\n{base}snapshot = true\nread_uncommitted = true\n\
+             [profiles.writer]\n{base}write_policy = \"allow\"\nsnapshot = true\n"
+        ),
+    )
+    .unwrap();
+    let profiled = |args: &[&str]| {
+        run(sqlh()
+            .arg("--profile")
+            .args(args)
+            .args(["-Q", "SELECT 1"])
+            .env("SQLH_CONFIG", &config))
+    };
+    for args in [
+        &["snap"][..],
+        &["snap", "--allow-write"],
+        &["snap", "--read-uncommitted"],
+        &["dirty", "--snapshot"],
+        &["both", "--snapshot=false"],
+        &["writer"],
+    ] {
+        assert_reached_connect(&profiled(args), &format!("{args:?}"));
+    }
+    refused(
+        &profiled(&["both"]),
+        "profile both has both read_uncommitted = true and snapshot = true, ",
+    );
+    refused(
+        &profiled(&["writer", "--snapshot"]),
+        "--snapshot applies to read-only runs, and profile writer has write_policy = \"allow\"",
+    );
+}
+
+// Decision 24 through the real exe: refused before anything connects, and never with
+// --allow-write as the way out.
+#[test]
+fn sql_that_holds_locks_is_refused() {
+    let refused = |flags: &[&str], sql: &str| {
+        let mut args = DEAD.to_vec();
+        args.extend(flags);
+        args.extend(["-Q", sql]);
+        let r = sqlh_args(&args);
+        assert_eq!(r.code, 5, "{sql}: {}", r.stdout);
+        before_status(&r.stdout).to_owned()
+    };
+    assert_eq!(
+        refused(&[], "SELECT a\nFROM dbo.t WITH (UPDLOCK)"),
+        "-- blocked: line 2: UPDLOCK holds its locks until the run ends, so other sessions wait \
+         on them (if it is a column name, write it as [UPDLOCK]); nothing was run. Remove it: a \
+         read without it releases its locks as it goes\n"
+    );
+    let snapshot = "SET TRANSACTION ISOLATION LEVEL SNAPSHOT; SELECT 1";
+    assert_eq!(
+        refused(&[], snapshot),
+        "-- blocked: line 1: SET TRANSACTION ISOLATION LEVEL SNAPSHOT can't work inside the \
+         run's read-only transaction, which has already begun (error 3951); nothing was run. \
+         Rerun with --snapshot, which sets it before the transaction begins\n"
+    );
+    // The cap is the run's own timeout, and the flag named is one that lets the SQL through.
+    let waits = "SET LOCK_TIMEOUT 20500; SELECT 1";
+    assert_eq!(
+        refused(&["--lock-timeout", "5"], waits),
+        "-- blocked: line 1: SET LOCK_TIMEOUT 20500 would wait longer than the run's lock \
+         timeout (5 s); nothing was run. Set 0 to 5000 (milliseconds), or rerun with \
+         --lock-timeout 21\n"
+    );
+    for (flags, sql) in [
+        (&["--lock-timeout", "21"][..], waits),
+        (&["--snapshot"], snapshot),
+        (&["--allow-write"], "SELECT a FROM dbo.t WITH (UPDLOCK)"),
+    ] {
+        let mut args = DEAD.to_vec();
+        args.extend(flags);
+        args.extend(["-Q", sql]);
+        assert_reached_connect(&sqlh_args(&args), sql);
+    }
+}
+
 // plan-history.md 2.8: the profile keys are checked like the others, with the line in the message.
 #[test]
 fn a_profile_with_a_bad_lock_setting_is_a_usage_error() {
@@ -4630,6 +4758,7 @@ fn a_profile_with_a_bad_lock_setting_is_a_usage_error() {
             "read_uncommitted = 1",
             "read_uncommitted must be true or false",
         ),
+        ("snapshot = \"yes\"", "snapshot must be true or false"),
         (
             "lock_timeout = 5\nlock_timeout = 6",
             "lock_timeout is set twice",
@@ -4821,8 +4950,8 @@ fn profile_add_saves_the_lock_settings_and_list_shows_them() {
         let header = lines.next().expect("a header").to_owned();
         assert!(
             header.ends_with(
-                "\twrite_policy:text\tlock_timeout:int\tread_uncommitted:bit\texact_count:bit\
-                 \tdescription:text"
+                "\twrite_policy:text\tlock_timeout:int\tread_uncommitted:bit\tsnapshot:bit\
+                 \texact_count:bit\tdescription:text"
             ),
             "{header}"
         );
@@ -4863,7 +4992,7 @@ fn profile_add_saves_the_lock_settings_and_list_shows_them() {
     let rows = listed();
     assert_eq!(rows.len(), 1, "{rows:?}");
     // A new profile refuses writes unless told otherwise (owner decision 12).
-    assert!(rows[0].ends_with("\tdeny\t5\t1\t1\tNULL"), "{}", rows[0]);
+    assert!(rows[0].ends_with("\tdeny\t5\t1\t0\t1\tNULL"), "{}", rows[0]);
 
     // Left out, they stay.
     let r = profiles(&["profiles", "add", "sqlh-ut-locks", "-d", "AppDb"]);
@@ -4893,7 +5022,7 @@ fn profile_add_saves_the_lock_settings_and_list_shows_them() {
         "{file}"
     );
     let rows = listed();
-    assert!(rows[0].ends_with("\tdeny\t0\t0\t0\tNULL"), "{}", rows[0]);
+    assert!(rows[0].ends_with("\tdeny\t0\t0\t0\t0\tNULL"), "{}", rows[0]);
 
     // A profile that never mentioned them shows what its runs get.
     let r = profiles(&[
@@ -4914,13 +5043,61 @@ fn profile_add_saves_the_lock_settings_and_list_shows_them() {
     assert!(
         !plain.contains("lock_timeout")
             && !plain.contains("read_uncommitted")
+            && !plain.contains("snapshot")
             && !plain.contains("exact_count"),
         "{file}"
     );
     let rows = listed();
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(rows[1].starts_with("sqlh-ut-plain\t"), "{}", rows[1]);
-    assert!(rows[1].ends_with("\tdeny\t10\t0\t0\tNULL"), "{}", rows[1]);
+    assert!(
+        rows[1].ends_with("\tdeny\t10\t0\t0\t0\tNULL"),
+        "{}",
+        rows[1]
+    );
+
+    // Snapshot is saved, kept and listed like them.
+    let snapshot = |args: &[&str]| {
+        let mut all = vec!["profiles", "add", "sqlh-ut-plain"];
+        all.extend(args);
+        profiles(&all)
+    };
+    for (args, row) in [
+        (&["--snapshot"][..], "\tdeny\t10\t0\t1\t0\tNULL"),
+        (&["-d", "AppDb"], "\tdeny\t10\t0\t1\t0\tNULL"),
+    ] {
+        let r = snapshot(args);
+        assert_eq!(r.code, 2, "{}", r.stdout);
+        assert!(saved().contains("\nsnapshot = true\n"), "{}", saved());
+        assert!(listed()[1].ends_with(row), "{:?}", listed());
+    }
+
+    // A profile has one isolation level: the second is refused, not saved, whichever is there.
+    let before = saved();
+    for (name, flag) in [
+        ("sqlh-ut-plain", "--read-uncommitted"),
+        ("sqlh-ut-both", "--snapshot"),
+    ] {
+        let mut args = vec![
+            "profiles",
+            "add",
+            name,
+            "-S",
+            "127.0.0.1,1",
+            "-l",
+            "1",
+            flag,
+        ];
+        if name == "sqlh-ut-both" {
+            args.push("--read-uncommitted");
+        }
+        let r = profiles(&args);
+        assert_eq!(r.code, 3, "{}", r.stdout);
+        assert_eq!(saved(), before);
+    }
+    let r = snapshot(&["--snapshot=false"]);
+    assert_eq!(r.code, 2, "{}", r.stdout);
+    assert!(saved().contains("\nsnapshot = false\n"), "{}", saved());
 
     // The out-of-range value is refused before anything is saved.
     let before = saved();
@@ -4978,10 +5155,10 @@ fn profile_list_shows_descriptions_and_searches_them() {
     );
     let header = "name:text\tdefault:bit\tserver:text\tdatabase:text\tauth:text\tuser:text\t\
                   password:text\twrite_policy:text\tlock_timeout:int\tread_uncommitted:bit\t\
-                  exact_count:bit\tdescription:text";
-    let a = "sqlh-ut-a\t1\t127.0.0.1,1\tNULL\twindows\tNULL\t-\tflag\t10\t0\t0\t\
+                  snapshot:bit\texact_count:bit\tdescription:text";
+    let a = "sqlh-ut-a\t1\t127.0.0.1,1\tNULL\twindows\tNULL\t-\tflag\t10\t0\t0\t0\t\
              prod \"reporting\" replica on C:\\\\data -- note: not a note | 100% ✓";
-    let b = "sqlh-ut-b\t0\t127.0.0.1,2\tNULL\twindows\tNULL\t-\tdeny\t10\t0\t0\tNULL";
+    let b = "sqlh-ut-b\t0\t127.0.0.1,2\tNULL\twindows\tNULL\t-\tdeny\t10\t0\t0\t0\tNULL";
 
     let r = list(&[]);
     assert_eq!(r.code, 0, "{}", r.stdout);
@@ -8940,7 +9117,7 @@ mod live {
     // plan-history.md 2.8, owner decision 7: what a connection looks like to the server. The lock
     // timeout and the deadlock priority are in every session, writes allowed or not;
     // READ UNCOMMITTED (isolation level 1, against the default READ COMMITTED, 2) only when
-    // asked for, with its note once.
+    // asked for, with its note once; SNAPSHOT (5) only with --snapshot (decision 24).
     #[test]
     #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
     fn every_session_gets_the_agent_defaults() {
@@ -8951,7 +9128,7 @@ mod live {
         let note = "-- note: reads were uncommitted (--read-uncommitted): rows may include \
                     uncommitted, duplicated or missing data\n";
         // (flags, @@LOCK_TIMEOUT in ms, isolation level, whether the note is said)
-        let cases: [(&[&str], &str, &str, bool); 9] = [
+        let cases: [(&[&str], &str, &str, bool); 13] = [
             (&[], "10000", "2", false),
             (&["--lock-timeout", "3"], "3000", "2", false),
             (&["--lock-timeout", "0"], "-1", "2", false),
@@ -8970,6 +9147,10 @@ mod live {
                 true,
             ),
             (&["--read-uncommitted=false"], "10000", "2", false),
+            (&["--snapshot"], "10000", "5", false),
+            (&["--snapshot", "--lock-timeout", "3"], "3000", "5", false),
+            (&["--snapshot=false"], "10000", "2", false),
+            (&["--check", "--snapshot"], "", "", false),
             // Nothing is read, so there is nothing to make uncommitted or to report.
             (&["--check", "--read-uncommitted"], "", "", false),
         ];
@@ -9100,7 +9281,8 @@ mod live {
     // --lock-timeout (default 10 s, here 2) with error 1222: an ordinary SQL error, exit 1,
     // on the line of the statement that waited. The same read with --read-uncommitted takes no
     // shared lock, so it doesn't wait: it returns at once, with the uncommitted row, and says
-    // so. (sqlh_test has no row versioning, so READ COMMITTED reads take locks.)
+    // so. (READ_COMMITTED_SNAPSHOT is off in sqlh_test, so READ COMMITTED reads take
+    // locks; that it allows snapshots changes only runs that ask for one.)
     #[test]
     #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
     fn a_blocked_read_fails_after_the_lock_timeout_unless_it_reads_uncommitted() {
@@ -9184,6 +9366,75 @@ mod live {
             elapsed < Duration::from_secs(5),
             "the dirty read took {elapsed:?}"
         );
+    }
+
+    // Decision 24: a --snapshot run reads the last committed rows past another session's open
+    // write, with nothing to wait for and no note, since nothing it returns is uncommitted. What
+    // a snapshot can't do fails with a note that names the setting. (tests/fixtures/sqlh_test.sql
+    // lets sqlh_test take snapshots.)
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn a_snapshot_run_reads_the_last_committed_rows_past_a_write() {
+        let (p, db) = target();
+        let probe = Probe::create(&p, &db);
+        let t = &probe.name;
+        let _blocker = hold_a_write(&p, &db, t);
+        let count = format!("SELECT COUNT(*) AS n FROM {t}");
+        for sql in [
+            count.clone(),
+            format!("SET TRANSACTION ISOLATION LEVEL SNAPSHOT; {count}"),
+        ] {
+            let r = live(&p, &db, &["--snapshot", "--lock-timeout", "1", "-Q", &sql]);
+            assert_eq!(r.code, 0, "{}", r.stdout);
+            assert_eq!(
+                before_status(&r.stdout),
+                "-- result 1\nn:int\n0\n-- 1 row\n"
+            );
+        }
+        // #temp work goes on as in any read-only run, but for DDL on a table that exists.
+        let temp = format!("SELECT COUNT(*) AS n INTO #c FROM {t};\nSELECT n FROM #c");
+        let r = live(&p, &db, &["--snapshot", "-Q", &temp]);
+        assert_eq!(r.code, 0, "{}", r.stdout);
+        let indexed = "CREATE TABLE #c (n int);\nCREATE INDEX i ON #c (n)";
+        let r = live(&p, &db, &["--snapshot", "-Q", indexed]);
+        assert_eq!(r.code, 1, "{}", r.stdout);
+        assert!(
+            r.stdout.contains("-- error 3964 (severity 16, ")
+                && r.stdout.contains(
+                    "\n-- note: the run read under snapshot isolation (--snapshot, or the \
+                     profile's snapshot = true); rerun with --snapshot=false\n"
+                ),
+            "{}",
+            r.stdout
+        );
+        let r = live(&p, &db, &["--snapshot=false", "-Q", indexed]);
+        assert_eq!(r.code, 0, "{}", r.stdout);
+    }
+
+    // sqlh's own SQL runs under the setting too: every command answers as it does without it.
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn the_schema_commands_work_under_snapshot() {
+        let (p, db) = target();
+        let probe = Probe::create(&p, &db);
+        let t = &probe.name;
+        for command in [
+            &["info"][..],
+            &["dbs"],
+            &["tables", "probe_%"],
+            &["describe", t],
+            &["find", "probe_%"],
+            &["def", "sys.sp_help"],
+            &["deps", t],
+            &["activity"],
+            &["errorlog", "--max-rows", "1"],
+        ] {
+            let mut args = vec!["--snapshot"];
+            args.extend(command);
+            let r = live(&p, &db, &args);
+            assert_eq!(r.code, 0, "{command:?}: {}", r.stdout);
+            assert!(!r.stdout.contains("-- error"), "{command:?}: {}", r.stdout);
+        }
     }
 
     // The note counts against --max-output like any note: the same rows, the same cap, fewer
@@ -14657,7 +14908,7 @@ mod live {
     // docs/mcp-mode.md §5, through sqlh mcp and the test server: calls on one profile share a
     // connection (--pool 1, so they queue and run in order), and nothing one call sets reaches
     // the next. The isolation level is the case the reset doesn't cover (the self-review's
-    // P1): a call that sets SERIALIZABLE is followed, on the same session, by READ COMMITTED.
+    // P1): a call that sets READ UNCOMMITTED is followed, on the same session, by READ COMMITTED.
     // A call's database lasts for that call only; info carries its connection note.
     #[test]
     #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
@@ -14681,7 +14932,7 @@ mod live {
                 2,
                 "query",
                 serde_json::json!({
-                    "sql": format!("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; {state}"),
+                    "sql": format!("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; {state}"),
                     "database": db,
                     "format": "json",
                 }),
@@ -14729,7 +14980,7 @@ mod live {
             "one session: {before} {first} {second}"
         );
         assert_eq!(before[1], 2, "a fresh login reads committed: {before}");
-        assert_eq!(first[1], 4, "the call's own SERIALIZABLE: {first}");
+        assert_eq!(first[1], 1, "the call's own READ UNCOMMITTED: {first}");
         assert_eq!(
             second[1], 2,
             "READ COMMITTED again on the reused session: {second}"
@@ -15959,9 +16210,9 @@ mod live {
             };
             let setter = format!(
                 "USE [{other}];\nSET ANSI_NULLS OFF;\nSET NOCOUNT ON;\nSET LANGUAGE French;\n\
-                 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n\
+                 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;\n\
                  SET IMPLICIT_TRANSACTIONS ON;\nSET ARITHIGNORE ON;\nSET XACT_ABORT ON;\n\
-                 SET LOCK_TIMEOUT 5;\nSET DEADLOCK_PRIORITY HIGH;\n\
+                 SET LOCK_TIMEOUT 5;\nSET DEADLOCK_PRIORITY -8;\n\
                  CREATE TABLE #sqlh_left (id int);\nINSERT #sqlh_left VALUES (1);\n{state}"
             );
             let set_document =
@@ -15969,14 +16220,14 @@ mod live {
             let set = first_row(&set_document);
             assert_eq!(set["spid"], fresh["spid"], "one session");
             assert_eq!(set["db"], other, "{set:?}");
-            assert_eq!(set["isolation"], 4, "SERIALIZABLE: {set:?}");
+            assert_eq!(set["isolation"], 1, "READ UNCOMMITTED: {set:?}");
             assert_eq!(
                 options(&set) & (ansi_nulls | nocount | others),
                 nocount | others,
                 "{set:?}"
             );
             assert_eq!(set["lock_timeout"], 5, "{set:?}");
-            assert_eq!(set["deadlock_priority"], 5, "HIGH: {set:?}");
+            assert_eq!(set["deadlock_priority"], -8, "{set:?}");
             assert_ne!(set["lock_timeout"], fresh["lock_timeout"], "{fresh:?}");
             assert_ne!(
                 set["deadlock_priority"], fresh["deadlock_priority"],
@@ -16222,7 +16473,7 @@ mod live {
 
         // Decision 17, amended (docs/mcp-mode.md §5, After a cancel), on one connection: a call
         // creates a #temp table, turns ANSI_NULLS off and NOCOUNT on, sets its language and
-        // SERIALIZABLE, and is cancelled by the client while it waits in a read (`Blocked`,
+        // READ UNCOMMITTED, and is cancelled by the client while it waits in a read (`Blocked`,
         // since the guard refuses WAITFOR). The driver keeps the connection: the server shows
         // the session idle with no open transaction, so put_back has rolled the wrapper back,
         // and with it dropped the #temp table, which was made inside the wrapper; and still at
@@ -16258,7 +16509,7 @@ mod live {
             let cancelled = format!(
                 "CREATE TABLE #sqlh_cancelled (id int);\nINSERT #sqlh_cancelled VALUES (1);\n\
                  SET ANSI_NULLS OFF;\nSET NOCOUNT ON;\nSET LANGUAGE French;\n\
-                 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n{}",
+                 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;\n{}",
                 blocked.read
             );
             mcp.request(2, "query", &json!({"sql": cancelled}));
@@ -16268,7 +16519,7 @@ mod live {
                  (SELECT COUNT(*) FROM sys.dm_exec_requests AS r \
                  WHERE r.session_id = s.session_id) AS requests";
             let running = on_server(&p, &db, spid, session);
-            assert_eq!(running["isolation"], 4, "{running:?}");
+            assert_eq!(running["isolation"], 1, "{running:?}");
             assert_eq!(running["ansi_nulls"], 0, "{running:?}");
             assert_ne!(
                 running["language_name"], fresh["language_name"],
@@ -16287,7 +16538,7 @@ mod live {
             let idle = on_server(&p, &db, spid, session);
             assert_eq!(idle["requests"], 0, "idle: {idle:?}");
             assert_eq!(idle["transactions"], 0, "the wrapper rolled back: {idle:?}");
-            assert_eq!(idle["isolation"], 4, "no call has run since: {idle:?}");
+            assert_eq!(idle["isolation"], 1, "no call has run since: {idle:?}");
             assert_eq!(idle["language_name"], running["language_name"], "{idle:?}");
 
             let next_document =
@@ -16345,6 +16596,88 @@ mod live {
                 }
             }
             entry.unwrap_or_else(|| panic!("no [profiles.{profile}] in {}", path.display()))
+        }
+
+        // Decision 24 through sqlh mcp, on one connection of a profile with snapshot = true (a
+        // copy of the test profile's entry, as in the next test): every call reads under
+        // SNAPSHOT, in the database it names too, past another session's open write; a level a
+        // call sets for itself is gone from the next; and the connection's reset, setup and USE
+        // all work at that level.
+        #[test]
+        #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+        fn mcp_a_snapshot_profile_reads_every_call_under_snapshot() {
+            let (p, db) = target();
+            let blocked = Blocked::on(&p, &db);
+            let (spelled, lines) = test_profile_entry(&p);
+            let kept: Vec<&str> = lines
+                .iter()
+                .map(String::as_str)
+                .filter(|line| {
+                    let key = line.split('=').next().unwrap_or("").trim();
+                    !["snapshot", "read_uncommitted"].contains(&key)
+                })
+                .collect();
+            let dir = OwnScratch::new("live_mcp_snapshot");
+            let config = dir.0.join("profiles.toml");
+            fs::write(
+                &config,
+                format!(
+                    "[profiles.{spelled}]\n{}\nsnapshot = true\n",
+                    kept.join("\n")
+                ),
+            )
+            .expect("the scratch profiles file");
+            let mut command = Command::new(exe());
+            command
+                .env("SQLH_CONFIG", &config)
+                .args(["mcp", "--profile", &spelled])
+                .args(MCP_FLAGS);
+            let mut mcp = Mcp::start(&mut command);
+
+            let state = "SELECT @@SPID AS spid, s.transaction_isolation_level AS isolation \
+                         FROM sys.dm_exec_sessions AS s WHERE s.session_id = @@SPID";
+            let read = format!("SELECT COUNT(*) AS n FROM {}", blocked.table());
+            let mut call = |id: u64, sql: &str| {
+                let arguments = json!({"sql": sql, "database": db, "format": "json"});
+                ok_document(&mcp.call(id, "query", arguments))
+            };
+            let first = first_row(&call(1, state));
+            assert_eq!(first["isolation"], 5, "{first:?}");
+            assert_eq!(first_row(&call(2, &read))["n"], 0, "the committed rows");
+            // Another level for one call, which then reads the open insert's row.
+            let dirty = format!("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; {read}");
+            assert_eq!(first_row(&call(3, &dirty))["n"], 1, "the open insert's row");
+            let next = call(4, state);
+            assert_eq!(next["connect_ms"], 0, "one connection");
+            assert_eq!(first_row(&next), first, "snapshot again, on one session");
+
+            let sql = "CREATE TABLE #c (n int);\nCREATE INDEX i ON #c (n)";
+            let (error, text) = tool_text(&mcp.call(5, "query", json!({"sql": sql})));
+            assert!(error, "{text}");
+            assert!(
+                text.contains("-- error 3964 ")
+                    && text.contains(
+                        "\n-- note: the profile's snapshot = true runs every call under snapshot \
+                         isolation, which a call can't change\n"
+                    ),
+                "{text}"
+            );
+            // The error rolled the wrapper back; the connection serves the next calls all the same.
+            for (id, tool) in [(6, "info"), (7, "activity"), (8, "databases")] {
+                let (error, text) = tool_text(&mcp.call(id, tool, json!({})));
+                assert!(!error, "{tool}: {text}");
+            }
+            let hint = format!("{read} WITH (HOLDLOCK)");
+            let (error, text) = tool_text(&mcp.call(9, "query", json!({"sql": hint})));
+            assert!(error, "{text}");
+            assert_eq!(
+                split_status(&text).0,
+                "-- blocked: line 1: HOLDLOCK holds its locks until the run ends, so other \
+                 sessions wait on them (if it is a column name, write it as [HOLDLOCK]); nothing \
+                 was run. Remove it: a read without it releases its locks as it goes\n"
+            );
+            let (code, _, stderr) = mcp.finish();
+            assert_eq!(code, 0, "{stderr}");
         }
 
         // docs/mcp-mode.md §3 (decision 18): a server reaches the profiles listed at its

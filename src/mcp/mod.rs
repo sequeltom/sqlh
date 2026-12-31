@@ -199,9 +199,11 @@ fn resolve(opts: &McpOpts) -> Result<(Vec<(String, config::Settings)>, Launch), 
         for_read_tools(&mut settings);
         // The profile's name as the file has it (`--profile` matches it in any case).
         let profile = config.find(name);
-        // `resolve` drops a profile's read_uncommitted when the profile allows writes (a write
-        // must not rest on a dirty read); here nothing can write, so the profile's choice holds.
-        settings.read_uncommitted = profile.and_then(|p| p.read_uncommitted).unwrap_or(false);
+        // `resolve` drops a profile's isolation level when the profile allows writes (a write must
+        // not rest on a dirty read); here nothing can write, so the profile's choice holds.
+        settings.isolation = profile.map_or(Ok(config::Isolation::default()), |p| {
+            config::isolation(&run_opts, p)
+        })?;
         let name = profile.map_or_else(|| name.clone(), |p| p.name.clone());
         described.push(Profile {
             name: name.clone(),
@@ -1602,7 +1604,7 @@ mod tests {
             allow_write: false,
             writes_off: Some(crate::guard::WritesOff::Mcp),
             lock_timeout: 10,
-            read_uncommitted: false,
+            isolation: config::Isolation::ReadCommitted,
             exact_count: false,
             profile: Some("fake".into()),
         };

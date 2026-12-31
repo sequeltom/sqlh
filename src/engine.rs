@@ -483,6 +483,7 @@ fn dead_before_work(error: &DbError, session: &Session) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Isolation;
     use crate::db::fake_server::{self, Conn, End, Fake, Turn, serve_pool};
     use crate::output::Limits;
     use crate::output::text::TextSink;
@@ -500,7 +501,7 @@ mod tests {
             allow_write: false,
             writes_off: None,
             lock_timeout: 10,
-            read_uncommitted: false,
+            isolation: Isolation::ReadCommitted,
             exact_count: false,
             profile: Some("fake".into()),
         }
@@ -1405,27 +1406,31 @@ mod tests {
     // that way.
     #[test]
     fn every_call_sets_the_isolation_level_the_reset_leaves_alone() {
-        for (read_uncommitted, level) in [(false, "READ COMMITTED"), (true, "READ UNCOMMITTED")] {
+        for (isolation, level) in [
+            (Isolation::ReadCommitted, "READ COMMITTED"),
+            (Isolation::ReadUncommitted, "READ UNCOMMITTED"),
+            (Isolation::Snapshot, "SNAPSHOT"),
+        ] {
             let fake = serve_pool(Vec::new());
             let profile = Settings {
-                read_uncommitted,
+                isolation,
                 ..settings(&fake)
             };
             let engine = Engine::new(vec![("fake".into(), profile)], DEFAULT_POOL, None);
-            let serializable = "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;";
+            let in_sql = "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;";
             let (first, second) = block_on(async {
-                let first = call(&engine, serializable, 30, &Cancel::new()).await;
+                let first = call(&engine, in_sql, 30, &Cancel::new()).await;
                 (first, plain(&engine).await)
             });
             assert_eq!(first.exit, Exit::Ok, "{}", first.text);
             assert_eq!(second.exit, Exit::Ok, "{}", second.text);
-            if !read_uncommitted {
+            if isolation != Isolation::ReadUncommitted {
                 assert_ok(&second);
             }
             assert_eq!(fake.accepted(), 1);
             assert_eq!(fake.resets(0), [false, false, false, true, false, false]);
             let sql = fake.sql(0);
-            assert_eq!(sql[1], serializable);
+            assert_eq!(sql[1], in_sql);
             let wanted = format!(" SET TRANSACTION ISOLATION LEVEL {level}; BEGIN TRANSACTION;");
             for setup in [&sql[0], &sql[3]] {
                 assert!(is_setup(setup) && setup.ends_with(&wanted), "{setup}");
@@ -2518,7 +2523,7 @@ mod tests {
     fn in_mcp_the_dirty_read_note_names_the_profiles_setting() {
         let fake = serve_pool(Vec::new());
         let profile = Settings {
-            read_uncommitted: true,
+            isolation: Isolation::ReadUncommitted,
             ..mcp_settings(&fake, 30)
         };
         let engine = Engine::new(vec![("fake".into(), profile)], DEFAULT_POOL, None);
@@ -2531,6 +2536,46 @@ mod tests {
              -- result 1\nx:int\n1\n-- 1 row\n\
              -- ok: 1 batch, N ms; ?/master, connect N ms\n"
         );
+    }
+
+    // Decision 24: a read a snapshot can't do says where the level came from, since the server's
+    // own advice is ALTER DATABASE; any other error, and the same one in a run without the
+    // setting, gets no note.
+    #[test]
+    fn a_read_the_snapshot_level_fails_says_where_the_level_came_from() {
+        const MCP: &str = "-- note: the profile's snapshot = true runs every call under snapshot \
+                           isolation, which a call can't change\n";
+        const CLI: &str = "-- note: the run read under snapshot isolation (--snapshot, or the \
+                           profile's snapshot = true); rerun with --snapshot=false\n";
+        for (isolation, number, advice, note) in [
+            (Isolation::Snapshot, 3952, Advice::Mcp, MCP),
+            (Isolation::Snapshot, 3964, Advice::Mcp, MCP),
+            (Isolation::Snapshot, 3952, Advice::Cli, CLI),
+            (Isolation::Snapshot, 208, Advice::Mcp, ""),
+            (Isolation::ReadCommitted, 3952, Advice::Mcp, ""),
+        ] {
+            let failing =
+                Conn::new().replying(2, fake_server::error(number, 16, "It can't be read."));
+            let fake = serve_pool(vec![failing]);
+            let mut profile = Settings {
+                isolation,
+                ..mcp_settings(&fake, 30)
+            };
+            profile.limits.advice = advice;
+            let engine = Engine::new(vec![("fake".into(), profile)], DEFAULT_POOL, None);
+            let called = block_on(plain(&engine));
+            assert_eq!(called.exit, Exit::SqlError, "{}", called.text);
+            let text = untimed(&called.text);
+            let expected = format!(
+                "-- error {number} (severity 16, state 1, line 1): It can't be read.\n{note}"
+            );
+            assert!(text.starts_with(&expected), "{text}");
+            assert_eq!(
+                text.matches("-- note: ").count(),
+                usize::from(!note.is_empty()),
+                "{text}"
+            );
+        }
     }
 
     const SOME_DIRTY: &str = "-- note: some reads were uncommitted (NOLOCK in the SQL): rows may \
@@ -2612,7 +2657,7 @@ mod tests {
     fn in_mcp_the_profiles_dirty_read_note_is_the_only_one() {
         let fake = serve_pool(Vec::new());
         let profile = Settings {
-            read_uncommitted: true,
+            isolation: Isolation::ReadUncommitted,
             ..mcp_settings(&fake, 30)
         };
         let engine = Engine::new(vec![("fake".into(), profile)], DEFAULT_POOL, None);
