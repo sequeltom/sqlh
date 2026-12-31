@@ -1189,8 +1189,8 @@ fn whole_number(token: Option<Token<'_>>) -> Option<i64> {
 
 /// Where a `SET` names an option that takes a value: what the text gives it.
 enum SetValue<'a> {
-    /// Nothing the servers take as a value (`=`, `.`, `+=`): a column's in an `UPDATE`, or their
-    /// syntax error.
+    /// Nothing the servers take as a value: a column's in an `UPDATE` (`=`, `+=`), or their error,
+    /// which sets nothing (`+10`, `(5)`, `-1.0`, `-@n`).
     None,
     Number(i64),
     /// A word, variable or string.
@@ -2048,6 +2048,12 @@ fn is_reserved(name: &str) -> bool {
     in_list(STATEMENT_START, name) || in_list(NOT_AN_ALIAS, name)
 }
 
+/// Whether a bare word can be a table's name. `is_reserved` holds a few words that T-SQL doesn't
+/// reserve: both servers read `FROM OUTPUT ([XLOCK])` as a table and its hint.
+fn can_name_a_table(word: &str) -> bool {
+    !is_reserved(word) || in_list(UNRESERVED_STARTS, word) || word.eq_ignore_ascii_case("OUTPUT")
+}
+
 /// Where the scan of `uncommitted_reads` stands in naming a table. Only a table's name or alias
 /// can take a hint without `WITH`, and `name (x)` means something else everywhere else.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2105,6 +2111,11 @@ fn defines_a_module(start: &Lexer<'_>) -> bool {
     }
 }
 
+/// The one of `LOCK_HINTS` that `name` spells, as the servers compare hints.
+fn lock_hint(name: &str) -> Option<&'static str> {
+    LOCK_HINTS.iter().find(|hint| spells(name, hint)).copied()
+}
+
 /// What in `sql` asks to read uncommitted data, for the run's note (decision 30(a), DESIGN.md
 /// §4.3). Not a guard check: nothing is refused, and it runs with writes allowed too, where the
 /// classifier doesn't.
@@ -2128,50 +2139,10 @@ fn defines_a_module(start: &Lexer<'_>) -> bool {
 /// and only on rare tokens, like `several_outputs`, so it needs no budget.
 pub fn uncommitted_reads(sql: &str) -> UncommittedReads {
     let mut found = UncommittedReads::default();
-    let lex = Lexer::new(sql);
-    if !defines_a_module(&lex) {
-        scan_hints(lex, &mut |seen| match seen {
-            Seen::Hint(hint) => found.hint(hint.name),
-            Seen::ReadUncommitted => found.isolation = true,
-        });
+    let mut lex = Lexer::new(sql);
+    if defines_a_module(&lex) {
+        return found;
     }
-    found
-}
-
-/// What `scan_hints` reports.
-enum Seen<'a> {
-    /// `NOLOCK` or `READUNCOMMITTED` in a `WITH (...)`, or whatever stands alone in the
-    /// parentheses after a table's name, which may be no hint at all.
-    Hint(Token<'a>),
-    /// `SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED`.
-    ReadUncommitted,
-}
-
-/// The first quoted lock hint in the one place both servers take a quoted hint: alone in the
-/// parentheses after a table's name (`FROM t ([UPDLOCK])`; `WITH ([UPDLOCK])` is error 102). Text
-/// alone tells that from a function's argument only as far as `uncommitted_reads` can: a table
-/// after a join's `ON` and a comma isn't seen.
-fn quoted_lock_hint<'a>(lex: Lexer<'a>) -> Option<Token<'a>> {
-    let mut found = None;
-    scan_hints(lex, &mut |seen| {
-        if let Seen::Hint(hint) = seen
-            && hint.kind == Kind::Quoted
-            && found.is_none()
-            && lock_hint(hint.name).is_some()
-        {
-            found = Some(hint);
-        }
-    });
-    found
-}
-
-/// The one of `LOCK_HINTS` that `name` spells, as the servers compare hints.
-fn lock_hint(name: &str) -> Option<&'static str> {
-    LOCK_HINTS.iter().find(|hint| spells(name, hint)).copied()
-}
-
-/// The pass behind `uncommitted_reads` and `quoted_lock_hint`. `dyn`, so that the exe holds it once.
-fn scan_hints<'a>(mut lex: Lexer<'a>, saw: &mut dyn FnMut(Seen<'a>)) {
     let mut depth = 0usize;
     let mut source = TableSource::Off;
     let mut source_depth = 0usize;
@@ -2212,7 +2183,7 @@ fn scan_hints<'a>(mut lex: Lexer<'a>, saw: &mut dyn FnMut(Seen<'a>)) {
                             && matches!(hint.kind, Kind::Word | Kind::Quoted)
                             && lex.kind(1) == Some(Kind::Punct(')'))
                         {
-                            saw(Seen::Hint(hint));
+                            found.hint(hint.name);
                         }
                         source = TableSource::Past;
                     }
@@ -2260,7 +2231,7 @@ fn scan_hints<'a>(mut lex: Lexer<'a>, saw: &mut dyn FnMut(Seen<'a>)) {
                                     || TABLE_HINTS.iter().any(|hint| next.spells_word(hint))
                             }) =>
                     {
-                        saw(Seen::Hint(token));
+                        found.hint(token.name);
                     }
                     "SET"
                         if lex
@@ -2271,7 +2242,7 @@ fn scan_hints<'a>(mut lex: Lexer<'a>, saw: &mut dyn FnMut(Seen<'a>)) {
                             && lex.word_is(3, "READ")
                             && lex.spells(4, "UNCOMMITTED") =>
                     {
-                        saw(Seen::ReadUncommitted);
+                        found.isolation = true;
                     }
                     _ => {}
                 }
@@ -2286,6 +2257,7 @@ fn scan_hints<'a>(mut lex: Lexer<'a>, saw: &mut dyn FnMut(Seen<'a>)) {
             }
         }
     }
+    found
 }
 
 /// Whether a batch whose text starts at `start` is a procedure call to the servers, by what comes
@@ -2425,9 +2397,9 @@ impl<'a> Guard<'a> {
         // Whether `before` is a `)` that closed a `TOP (` clause: `DELETE TOP (1) #t` names its
         // target there.
         let mut closed_top = false;
-        // `quoted_lock_hint` of the whole batch, looked up once, at the first quoted name that
-        // could be one.
-        let mut quoted_hint: Option<Option<Token<'a>>> = None;
+        // The token before the last `(`, or before the first of several: `t (([XLOCK]))` is a hint
+        // too.
+        let mut opener: Option<Token<'a>> = None;
         while let Some(token) = lex.next() {
             let call_on = stats_call.read(&token);
             let named = before.replace(token);
@@ -2435,6 +2407,9 @@ impl<'a> Guard<'a> {
             match token.kind {
                 Kind::Punct('(') => {
                     depth += 1;
+                    if named.is_none_or(|t| t.kind != Kind::Punct('(')) {
+                        opener = named;
+                    }
                     if let Some(line) = call_on
                         && held.is_none()
                         && let Err(blocked) = check_physical_stats(line, &lex)
@@ -2467,6 +2442,27 @@ impl<'a> Guard<'a> {
                     }
                     depth = depth.saturating_sub(1);
                 }
+                // Both servers take a quoted hint alone in the parentheses after a table's name
+                // (`WITH ([XLOCK])` is error 102). Whether the name is a table's or a function's
+                // can't be told surely from the text (after a derived table, a join's `ON` or
+                // `APPLY`), so any name counts; a column can be written with its table's.
+                Kind::Quoted
+                    if held.is_none()
+                        && named.is_some_and(|t| t.kind == Kind::Punct('('))
+                        && lex.kind(0) == Some(Kind::Punct(')'))
+                        && opener.is_some_and(|t| match t.kind {
+                            Kind::Word => can_name_a_table(t.name),
+                            kind => matches!(kind, Kind::Quoted | Kind::Temp),
+                        })
+                        && let Some(hint) = lock_hint(token.name) =>
+                {
+                    let column = format!("t.{}", shown(token.text));
+                    let blocked = self.holds_locks(token.line, hint, Some(&column));
+                    if open.is_empty() {
+                        return Err(blocked);
+                    }
+                    hold(&mut held, lex.pos, blocked);
+                }
                 // A write to `#t` is to scratch, but an alias or a CTE can be named so, and a
                 // write through it reaches the table behind it (decision 61).
                 // A quoted name that starts with ASCII other than `#` can't read as a temp table's
@@ -2488,21 +2484,6 @@ impl<'a> Guard<'a> {
                         }
                         hold(&mut held, lex.pos, blocked);
                     }
-                }
-                Kind::Quoted
-                    if held.is_none()
-                        && named.is_some_and(|t| t.kind == Kind::Punct('('))
-                        && lex.kind(0) == Some(Kind::Punct(')'))
-                        && let Some(hint) = lock_hint(token.name)
-                        && quoted_hint
-                            .get_or_insert_with(|| quoted_lock_hint(self.lexer()))
-                            .is_some_and(|t| std::ptr::eq(t.text, token.text)) =>
-                {
-                    let blocked = self.holds_locks(token.line, hint, None);
-                    if open.is_empty() {
-                        return Err(blocked);
-                    }
-                    hold(&mut held, lex.pos, blocked);
                 }
                 // Once something is held, a later keyword can't come first.
                 Kind::Word if held.is_none() => {
@@ -2763,7 +2744,8 @@ impl<'a> Guard<'a> {
             // Anywhere, not only where a hint goes: a table list is only guessed at from the text
             // (`uncommitted_reads`), and a missed lock hint blocks other sessions.
             word if LOCK_HINTS.contains(&word) => {
-                return Err(self.holds_locks(line, word, Some(token.text)));
+                let column = format!("[{}]", shown(token.text));
+                return Err(self.holds_locks(line, word, Some(&column)));
             }
             word if BLOCKED.contains(&word) => {
                 return Err(Blocked::write(
@@ -2790,10 +2772,10 @@ impl<'a> Guard<'a> {
     }
 
     /// The refusal of what holds locks past its statement: `what`, a hint or an isolation level.
-    /// `written` is a bare word's own text, which may be a column's name instead.
-    fn holds_locks(&self, line: u32, what: &str, written: Option<&str>) -> Blocked {
-        let or_column = written.map_or_else(String::new, |text| {
-            format!(" (if it is a column name, write it as [{}])", shown(text))
+    /// `column` is how to write a hint's word where it is a column's name instead.
+    fn holds_locks(&self, line: u32, what: &str, column: Option<&str>) -> Blocked {
+        let or_column = column.map_or_else(String::new, |written| {
+            format!(" (if it is a column name, write it as {written})")
         });
         let reason = format!(
             "{what} holds its locks until the run ends, so other sessions wait on them{or_column}"
@@ -2865,19 +2847,18 @@ impl<'a> Guard<'a> {
 
     /// `check_contention_set`, for the priority at `value`.
     fn check_deadlock_priority(&self, line: u32, value: &Lexer<'a>) -> Result<(), Blocked> {
-        let shown = match set_value(value) {
+        const RAISES: &str = "can make another session the deadlock victim instead of this one";
+        let (shown, why) = match set_value(value) {
             SetValue::None => return Ok(()),
             SetValue::Number(-10..=-5) => return Ok(()),
             SetValue::Other(t) if t.spells_word("LOW") => return Ok(()),
-            SetValue::Number(n) => n.to_string(),
-            SetValue::Other(t) => shown(t.text).into_owned(),
+            SetValue::Number(n) => (n.to_string().into(), RAISES),
+            SetValue::Other(t) if t.kind == Kind::Word => (shown(t.text), RAISES),
+            SetValue::Other(t) => (shown(t.text), "isn't a value sqlh can check"),
         };
         Err(contention(
             line,
-            format!(
-                "SET DEADLOCK_PRIORITY {shown} can make another session the deadlock victim \
-                 instead of this one"
-            ),
+            format!("SET DEADLOCK_PRIORITY {shown} {why}"),
             "Remove it: the run is already at LOW, and only LOW or -10 to -5 may be set".into(),
             None,
         ))
@@ -11374,36 +11355,55 @@ mod tests {
                     assert!(!b.lifted_by_write);
                 }
             }
-            // Quoted, it is the hint only alone in the parentheses after a table's name.
+            // Quoted, it is the hint only alone in the parentheses after a table's name, and any
+            // name could be a table's.
             for quoted in [
                 format!("[{hint}]"),
                 format!("[{hint} ]"),
                 format!("\"{hint}\""),
                 format!("[{hint}\u{200D}]"),
+                format!("[\u{200D}{hint}]"),
+                format!("[\u{218}{hint}]"),
             ] {
                 for sql in [
                     format!("SELECT * FROM t ({quoted})"),
+                    format!("SELECT * FROM t (({quoted}))"),
+                    format!("SELECT * FROM [t]({quoted})"),
+                    format!("SELECT * FROM #t ({quoted})"),
+                    format!("SELECT * FROM (SELECT 1 AS x) AS d, dbo.t ({quoted})"),
+                    format!("SELECT * FROM (VALUES (1)) AS v(x), t ({quoted})"),
+                    format!("SELECT * FROM a JOIN b ON a.x = b.x, t ({quoted})"),
+                    format!("SELECT * FROM a CROSS APPLY t ({quoted})"),
+                    // Words the guard's lists hold and T-SQL doesn't reserve.
+                    format!("SELECT * FROM GET ({quoted})"),
+                    format!("SELECT * FROM dbo.move ({quoted})"),
+                    format!("SELECT * FROM Output ({quoted})"),
+                    format!("SELECT * FROM THROW ({quoted})"),
+                    // A function's argument or a column list, which reads the same.
+                    format!("SELECT * FROM a CROSS APPLY f({quoted})"),
+                    format!("INSERT INTO #t ({quoted}) SELECT 1"),
                     format!("SELECT * FROM a, dbo.t ({quoted})"),
                     format!("SELECT * FROM a JOIN dbo.t ({quoted}) ON 1 = 1"),
                     format!("SELECT * FROM (t ({quoted}) JOIN b ON 1 = 1)"),
-                    format!("SELECT MAX({quoted}) FROM t ({quoted})"),
                 ] {
                     let b = blocked(&sql);
                     assert_eq!(
                         b.reason,
                         format!(
                             "{hint} holds its locks until the run ends, so other sessions wait \
-                             on them"
+                             on them (if it is a column name, write it as t.{})",
+                            shown(&quoted)
                         ),
                         "{sql:?}"
                     );
                     assert_eq!(b.advice, advice, "{sql:?}");
                 }
-                // What the reason tells a reader to write works everywhere a column goes.
                 for sql in [
-                    format!("SELECT {quoted}, MAX({quoted}) FROM t WHERE ({quoted}) = 1"),
-                    format!("SELECT a, MAX({quoted}) FROM t GROUP BY a, ({quoted})"),
-                    format!("INSERT INTO #t ({quoted}) SELECT 1"),
+                    format!("SELECT {quoted} FROM t WHERE ({quoted}) = 1"),
+                    format!("SELECT a, MAX(t.{quoted}) FROM t GROUP BY a, ({quoted})"),
+                    format!("SELECT a FROM t WHERE 1 IN ({quoted})"),
+                    format!("SELECT dbo.f(1, {quoted}), dbo.f(1, ({quoted})) FROM t"),
+                    format!("INSERT INTO #t (#t.{quoted}) SELECT 1"),
                     format!("SELECT 1 AS {quoted}"),
                     format!("SELECT * FROM {quoted}"),
                 ] {
@@ -11413,7 +11413,7 @@ mod tests {
             allowed(&format!("SELECT '{hint}' -- {hint}\n/* {hint} */"));
         }
         // The first that is a hint, past one that isn't, and on its own line.
-        let b = blocked("SELECT MAX([XLOCK])\nFROM t ([UPDLOCK])");
+        let b = blocked("SELECT MAX(t.[XLOCK])\nFROM t ([UPDLOCK])");
         assert_eq!(b.line, 2);
         assert!(b.reason.starts_with("UPDLOCK holds"), "{}", b.reason);
         // These let their locks go with the statement, or take none.
@@ -11522,20 +11522,22 @@ mod tests {
         ] {
             allowed(&format!("SET DEADLOCK_PRIORITY {value}; SELECT 1"));
         }
-        for (value, shown) in [
-            ("NORMAL", "NORMAL"),
-            ("HIGH", "HIGH"),
-            ("-4", "-4"),
-            ("- 4", "-4"),
-            ("0", "0"),
-            ("10", "10"),
-            ("@p", "@p"),
-            ("'HIGH'", "'HIGH'"),
-            ("N'HIGH'", "N'HIGH'"),
-            ("[HIGH]", "[HIGH]"),
+        const RAISES: &str = "can make another session the deadlock victim instead of this one";
+        const UNREAD: &str = "isn't a value sqlh can check";
+        for (value, shown, why) in [
+            ("NORMAL", "NORMAL", RAISES),
+            ("HIGH", "HIGH", RAISES),
+            ("-4", "-4", RAISES),
+            ("- 4", "-4", RAISES),
+            ("0", "0", RAISES),
+            ("10", "10", RAISES),
+            ("@p", "@p", UNREAD),
+            ("'HIGH'", "'HIGH'", UNREAD),
+            ("N'HIGH'", "N'HIGH'", UNREAD),
+            ("[HIGH]", "[HIGH]", UNREAD),
             // Past -10 is the servers' error; LOW quoted is LOW, but the rule asks for the word.
-            ("-11", "-11"),
-            ("'LOW'", "'LOW'"),
+            ("-11", "-11", RAISES),
+            ("'LOW'", "'LOW'", UNREAD),
         ] {
             for option in [
                 "DEADLOCK_PRIORITY",
@@ -11544,13 +11546,7 @@ mod tests {
             ] {
                 let b = blocked(&format!("SELECT 1\nSET {option} {value}"));
                 assert_eq!(b.line, 2);
-                assert_eq!(
-                    b.reason,
-                    format!(
-                        "SET DEADLOCK_PRIORITY {shown} can make another session the deadlock \
-                         victim instead of this one"
-                    )
-                );
+                assert_eq!(b.reason, format!("SET DEADLOCK_PRIORITY {shown} {why}"));
                 let advice =
                     "Remove it: the run is already at LOW, and only LOW or -10 to -5 may be set";
                 assert_eq!(b.advice, advice);
@@ -11662,6 +11658,10 @@ mod tests {
             "SET [LOCK_TIMEOUT] 99999",
             "SET NOCOUNT, LOCK_TIMEOUT 99999",
             "SET LOCK_TIMEOUT",
+            "SET LOCK_TIMEOUT -1.0",
+            "SET LOCK_TIMEOUT -0x1",
+            "SET DEADLOCK_PRIORITY +10",
+            "SET DEADLOCK_PRIORITY -4e0",
             "SELECT 'SET LOCK_TIMEOUT -1' -- SET DEADLOCK_PRIORITY HIGH",
         ] {
             allowed(sql);
@@ -11695,28 +11695,5 @@ mod tests {
             ..READ_ONLY
         };
         assert_eq!(check("SELECT * FROM t WITH (XLOCK)", writes), Ok(()));
-    }
-
-    // The table-list pass runs once for a batch, however many quoted names could be hints.
-    #[test]
-    fn looking_for_quoted_lock_hints_takes_linear_work() {
-        let work = |n: usize| {
-            let sql = format!("SELECT {} 1 FROM t", "MAX([XLOCK]), ".repeat(n));
-            let work = Work::new(&sql, WORK_BASE, WORK_PER_BYTE);
-            let guard = Guard {
-                sql: &sql,
-                work: &work,
-                compile_only: false,
-                reused_session: false,
-                lock_timeout: 10,
-                snapshot: false,
-            };
-            assert_eq!(guard.check_writes(), Ok(()));
-            assert!(!work.exceeded());
-            work.used.get() as f64 / sql.len() as f64
-        };
-        // Per byte, at two sizes a hundred times apart.
-        let (small, large) = (work(100), work(10_000));
-        assert!(large < small * 1.1, "{small} {large}");
     }
 }

@@ -9411,6 +9411,46 @@ mod live {
         assert_eq!(r.code, 0, "{}", r.stdout);
     }
 
+    // Decision 24: what makes the guard refuse a quoted lock hint after any name (DESIGN.md §7).
+    // Each shape holds an exclusive lock past its statement on the servers, and is refused in a
+    // read-only run.
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn quoted_lock_hints_hold_their_locks_wherever_the_guard_refuses_them() {
+        let (p, db) = target();
+        let probe = Probe::create(&p, &db);
+        let t = &probe.name;
+        for read in [
+            format!("SELECT * FROM {t} ([XLOCK])"),
+            format!("SELECT * FROM {t} (([XLOCK]))"),
+            format!("SELECT * FROM {t} ([\u{200D}XLOCK])"),
+            format!("SELECT * FROM {t} ([\u{218}XLOCK])"),
+            format!("SELECT * FROM (SELECT 1 AS x) AS d, {t} ([XLOCK])"),
+            format!("SELECT * FROM (VALUES (1)) AS v(x), {t} ([XLOCK])"),
+            format!(
+                "SELECT * FROM (SELECT 1 AS x) AS d JOIN (SELECT 1 AS x) AS e ON d.x = e.x, {t} \
+                 ([XLOCK])"
+            ),
+            format!("SELECT * FROM (SELECT 1 AS x) AS d CROSS APPLY {t} ([XLOCK])"),
+        ] {
+            let r = live(&p, &db, &["-Q", &read]);
+            assert_eq!(r.code, 5, "{read}: {}", r.stdout);
+            assert!(
+                r.stdout.starts_with("-- blocked: line 1: XLOCK holds "),
+                "{read}: {}",
+                r.stdout
+            );
+            let held = format!(
+                "BEGIN TRAN;\n{read};\nSELECT COUNT(*) AS held FROM sys.dm_tran_locks WHERE \
+                 request_session_id = @@SPID AND resource_database_id = DB_ID() AND request_mode \
+                 IN ('X', 'IX') AND resource_associated_entity_id = OBJECT_ID(N'{t}');\nROLLBACK"
+            );
+            let r = live(&p, &db, &["--allow-write", "-Q", &held]);
+            assert_eq!(r.code, 0, "{read}: {}", r.stdout);
+            assert!(r.stdout.contains("\nheld:int\n1\n"), "{read}: {}", r.stdout);
+        }
+    }
+
     // sqlh's own SQL runs under the setting too: every command answers as it does without it.
     #[test]
     #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
