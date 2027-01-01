@@ -86,6 +86,20 @@ Not measured: `sqlh mcp` launched by the desktop app itself, as its configured s
 5. **Same change:** DESIGN.md §8 (the subcommand and the `rm` note), `src/help.txt`, tests (`profile.rs` unit tests with a fake store, a process-level test in `tests/cli.rs`, an `rm` of the default that prints the note), and `docs/agent-features.md` only if it changes what an agent gains (likely not: it is a person's setup command).
 6. **Open:** the owner has not yet approved the design; record it in §6 as a decision when taken.
 
+### Choosing MCP profiles in the profiles file (suggestion, 2027-01-01; not evaluated, not decided)
+
+From the owner, while setting up `sqlh mcp` in an agent app on another machine: profile names in the harness's launch arguments mix data with configuration, and belong somewhere else. The design below is the suggestion of the agent session that helped with that setup, outside this repository. It was written from the docs, without reading the code. **The main sqlh session evaluates it before anything is built;** it would amend decision 18.
+1. **The problem:** `sqlh mcp` needs at least one `--profile`, so every harness entry on every machine repeats names that only that machine's `profiles.toml` defines. Renaming a profile, or changing which ones agents may use, means editing each harness's config. The arguments are also easy to enter wrong: one app took them as a single string and the server didn't start.
+2. **What to keep from decision 18:** the owner sets the reach, a tool call can't widen it, and nothing is served that the owner didn't choose. So "serve every profile" is not the suggestion: a profiles file can hold servers and high-privilege logins that agents shouldn't reach.
+3. **The suggestion:** a key on each profile, for example `mcp = true`, unset meaning no. `sqlh mcp` with no `--profile` serves the marked profiles, read once at launch as now, and with none marked it fails at launch and names the fix. Every harness entry is then the same: `sqlh mcp`. `--profile` stays as an override that serves exactly the profiles it lists, marked or not, for a harness that needs a different set.
+4. **Compatibility is not a concern (owner, 2027-01-01):** before 1.0 a breaking change is acceptable without notice, and the owner updates his own machines by hand. An older sqlh refuses a profiles file with a key it doesn't know (DESIGN.md §8).
+5. **To evaluate:**
+   - Whether a mark per profile is better than one top-level list, such as `mcp = ["a", "b"]` beside `default`.
+   - The wider effect of a mark: it opens the profile to every harness on the machine that runs a bare `sqlh mcp`, where a launch list opens it to one.
+   - Who can set it: `profiles add` can run unattended (decision 12), so an agent with a shell could mark a profile, though it could often edit its harness's config too.
+   - How it is set and shown (`profiles add`, `profiles list`), and whether to build it with "Setting the default profile" above, which touches the same commands.
+   - Whether `--profile` is still worth keeping on `sqlh mcp`.
+
 ### Phase 6: command categorization (VISION priority 4)
 
 **Build order (decision 51, 2026-11-01):** Part 1 in six thin slices, each released and used before the next, starting with refusal wording and the five small items; Part 2 waits for real use. §6, decision 51, lists the slices and the live checks each needs.
