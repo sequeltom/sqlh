@@ -88,6 +88,9 @@ pub struct Opts {
     /// `--read-uncommitted[=true|false]`: read without shared locks, in read-only runs
     /// (DESIGN.md §4.3). Unset defers to the profile.
     pub read_uncommitted: Option<bool>,
+    /// `--snapshot[=true|false]`: read under SNAPSHOT isolation, in read-only runs (DESIGN.md
+    /// §4.3). Unset defers to the profile.
+    pub snapshot: Option<bool>,
     /// `--exact-count[=true|false]`: count every row that is not shown, however long that takes
     /// (DESIGN.md §4.4). Unset defers to the profile.
     pub exact_count: Option<bool>,
@@ -337,6 +340,7 @@ fn parse_from(mut p: lexopt::Parser) -> Result<Command, String> {
             Long("read-uncommitted") => {
                 o.read_uncommitted = Some(switch(&mut p, "--read-uncommitted")?)
             }
+            Long("snapshot") => o.snapshot = Some(switch(&mut p, "--snapshot")?),
             Long("exact-count") => o.exact_count = Some(switch(&mut p, "--exact-count")?),
             Short('N') => {
                 o.encrypt = Some(match p.optional_value() {
@@ -659,6 +663,19 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_is_a_switch() {
+        assert_eq!(opts(&["x"]).snapshot, None);
+        let o = opts(&["--snapshot", "SELECT 1"]);
+        assert_eq!(o.snapshot, Some(true));
+        assert_eq!(o.query.as_deref(), Some("SELECT 1"));
+        assert_eq!(opts(&["--snapshot=false", "x"]).snapshot, Some(false));
+        assert_eq!(
+            parse_args(&["--snapshot=maybe", "x"]).err().unwrap(),
+            "--snapshot=maybe: expected true or false"
+        );
+    }
+
+    #[test]
     fn profile_add_takes_the_lock_settings() {
         match parse_args(&[
             "profiles",
@@ -669,10 +686,12 @@ mod tests {
             "--lock-timeout",
             "0",
             "--read-uncommitted=false",
+            "--snapshot",
         ]) {
             Ok(Command::Profile(ProfileCommand::Add { opts, .. })) => {
                 assert_eq!(opts.lock_timeout, Some(0));
                 assert_eq!(opts.read_uncommitted, Some(false));
+                assert_eq!(opts.snapshot, Some(true));
             }
             _ => panic!("expected profiles add"),
         }

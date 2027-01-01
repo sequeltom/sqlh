@@ -11,6 +11,11 @@ GO
 IF (SELECT recovery_model_desc FROM sys.databases WHERE name = N'sqlh_test') <> N'SIMPLE'
     ALTER DATABASE sqlh_test SET RECOVERY SIMPLE;
 GO
+-- For the --snapshot tests (decision 24). It changes no other run: READ_COMMITTED_SNAPSHOT stays
+-- off, so READ COMMITTED reads take locks.
+IF (SELECT snapshot_isolation_state FROM sys.databases WHERE name = N'sqlh_test') <> 1
+    ALTER DATABASE sqlh_test SET ALLOW_SNAPSHOT_ISOLATION ON;
+GO
 USE sqlh_test;
 GO
 -- The scratch marker: the live tests write only to a database that has this table, and

@@ -10,7 +10,7 @@ use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::config::{self, Settings};
+use crate::config::{self, Isolation, Settings};
 use crate::console;
 use crate::db::{
     self, Backpressure, BatchSink, Cancel, Column, Counting, DbError, ServerMessage, Session, Stop,
@@ -234,23 +234,24 @@ fn uncommitted_in_sql_note(reads: guard::UncommittedReads) -> Option<String> {
 /// isolation level is set before the transaction begins, so it is the transaction's from its
 /// first statement.
 ///
-/// The level is set every time, not only for READ UNCOMMITTED: on SQL Server (all but Azure SQL
+/// The level is set every time, not only for another than READ COMMITTED: on SQL Server (all but Azure SQL
 /// Database) the connection reset a reused connection gets (`Session::reset_before_next`,
 /// `sp_reset_connection`) restores the login's options but not the isolation level, so a call
-/// that ran `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE` (which the guard allows) would
-/// otherwise hand that level to the next call on its connection. READ COMMITTED is a fresh
+/// that ran `SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED` (which the guard allows) would
+/// otherwise hand that level to the next call on its connection. SNAPSHOT works only from here: a
+/// transaction that began under another level can't change to it (3951). READ COMMITTED is a fresh
 /// login's level, and still reads row versions where the database has READ_COMMITTED_SNAPSHOT
 /// on, so a run on a new connection reads as it did before.
-pub(crate) fn session_setup(lock_timeout: u32, read_uncommitted: bool, wrap: bool) -> String {
+pub(crate) fn session_setup(lock_timeout: u32, isolation: Isolation, wrap: bool) -> String {
     let mut setup = format!(
         "{SESSION_SETUP} {AGENT_DEFAULTS} SET LOCK_TIMEOUT {};",
         config::lock_timeout_ms(lock_timeout)
     );
-    if read_uncommitted {
-        setup.push_str(" SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;");
-    } else {
-        setup.push_str(" SET TRANSACTION ISOLATION LEVEL READ COMMITTED;");
-    }
+    setup.push_str(match isolation {
+        Isolation::ReadCommitted => " SET TRANSACTION ISOLATION LEVEL READ COMMITTED;",
+        Isolation::ReadUncommitted => " SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;",
+        Isolation::Snapshot => " SET TRANSACTION ISOLATION LEVEL SNAPSHOT;",
+    });
     if wrap {
         setup.push_str(" BEGIN TRANSACTION;");
     }
@@ -281,6 +282,10 @@ pub(crate) struct RunPolicy {
     /// The user's SQL is one read that a transaction breaks (`guard::runs_alone`), which runs
     /// without the wrapper and is all the run does (`prepare` sets it).
     pub(crate) alone: bool,
+    /// `Settings::lock_timeout`, which bounds what the SQL may set.
+    pub(crate) lock_timeout: u32,
+    /// The run reads under SNAPSHOT, so the SQL may name that level.
+    pub(crate) snapshot: bool,
 }
 
 impl RunPolicy {
@@ -293,6 +298,8 @@ impl RunPolicy {
             continue_on_error: request.continue_on_error,
             reused_session: settings.writes_off == Some(guard::WritesOff::Mcp),
             alone: false,
+            lock_timeout: settings.lock_timeout,
+            snapshot: settings.isolation == Isolation::Snapshot,
         }
     }
 
@@ -302,6 +309,8 @@ impl RunPolicy {
             writes: self.allow_write,
             compile_only: self.check,
             reused_session: self.reused_session,
+            lock_timeout: self.lock_timeout,
+            snapshot: self.snapshot,
         }
     }
 
@@ -533,7 +542,13 @@ pub(crate) struct Accounting {
     stopped_batches: usize,
     /// The batches whose stopped count cancelled the rest (decision 45), by number.
     cut_batches: Vec<usize>,
+    /// The error the batch being run got for running under SNAPSHOT (`NOT_UNDER_SNAPSHOT`).
+    batch_not_under_snapshot: Option<u32>,
 }
+
+/// The errors of SQL that SNAPSHOT isolation doesn't allow: the database doesn't allow snapshots
+/// (3952), or the statement is DDL, such as `CREATE INDEX` on a #temp table (3964).
+const NOT_UNDER_SNAPSHOT: [u32; 2] = [3952, 3964];
 
 impl Accounting {
     /// The run's outcome: `result`, with the counts the run kept.
@@ -551,6 +566,7 @@ impl Accounting {
         self.batch_stopped = false;
         self.batch_number = number;
         self.batch_later_statements = later_statements;
+        self.batch_not_under_snapshot = None;
     }
 
     /// Whether the batch being run reported an error (severity 11 or more).
@@ -611,6 +627,11 @@ impl BatchSink for Counted<'_> {
         self.out.error(error)?;
         self.counts.errors += 1;
         self.counts.batch_max_severity = self.counts.batch_max_severity.max(error.severity);
+        if NOT_UNDER_SNAPSHOT.contains(&error.number) {
+            // 3964's way out is the one that serves both.
+            let number = Some(error.number);
+            self.counts.batch_not_under_snapshot = self.counts.batch_not_under_snapshot.max(number);
+        }
         Ok(())
     }
 }
@@ -675,7 +696,7 @@ pub(crate) fn unconnected_settings(allow_write: bool) -> Settings {
         allow_write,
         writes_off: None,
         lock_timeout: 10,
-        read_uncommitted: false,
+        isolation: Isolation::ReadCommitted,
         exact_count: false,
         profile: None,
     }
@@ -761,7 +782,11 @@ pub(crate) fn prepare(
     // case the note matters most for. `--check` reads nothing, and a run under READ UNCOMMITTED
     // already says so of every read, so neither needs the pass over the text.
     let mut uncommitted_reads = guard::UncommittedReads::default();
-    if user && blocked.is_none() && !policy.check && !settings.read_uncommitted {
+    if user
+        && blocked.is_none()
+        && !policy.check
+        && settings.isolation != Isolation::ReadUncommitted
+    {
         for batch in &batches {
             uncommitted_reads.add(guard::uncommitted_reads(&batch.sql));
         }
@@ -1125,9 +1150,13 @@ pub(crate) async fn setup(
     cancel: &Cancel,
 ) -> Result<u128, DbError> {
     let policy = prepared.policy;
-    // `--check` reads nothing, so there is no read to make uncommitted and none to report.
-    let read_uncommitted = settings.read_uncommitted && !policy.check;
-    let setup = session_setup(settings.lock_timeout, read_uncommitted, policy.wrap());
+    // `--check` reads nothing, so there is no read for a level to change and none to report.
+    let isolation = if policy.check {
+        Isolation::ReadCommitted
+    } else {
+        settings.isolation
+    };
+    let setup = session_setup(settings.lock_timeout, isolation, policy.wrap());
     // Debug builds only: SQL sent ahead of the setup in the same batch, so that a test can
     // start from a session whose `XACT_ABORT` is ON (as a server's `user options` would make
     // it) without touching the server's configuration. The setup's OFF has to undo it (R14).
@@ -1182,7 +1211,7 @@ pub(crate) async fn run_opened(
     let (sources, batches, policy) = (&prepared.sources, &prepared.batches, prepared.policy);
     let report = prepared.report != Report::Off;
     let wrap = policy.wrap();
-    let read_uncommitted = settings.read_uncommitted && !policy.check;
+    let read_uncommitted = settings.isolation == Isolation::ReadUncommitted && !policy.check;
     // Said once, up front, where an output cut short by --max-output still has it.
     if read_uncommitted {
         out.note(&read_uncommitted_note(settings.limits.advice))
@@ -1318,6 +1347,31 @@ pub(crate) async fn run_opened(
             stats.batches_run += 1;
             out.end_batch(started.elapsed().as_millis())
                 .map_err(output_failure)?;
+            // The server's advice is ALTER DATABASE; the reader's way out is another level.
+            if settings.isolation == Isolation::Snapshot
+                && let Some(number) = counts.batch_not_under_snapshot
+            {
+                out.note(match settings.limits.advice {
+                    output::Advice::Cli => {
+                        "the run read under snapshot isolation (--snapshot, or the profile's \
+                         snapshot = true); rerun with --snapshot=false, and without any SET \
+                         TRANSACTION ISOLATION LEVEL SNAPSHOT in the SQL"
+                    }
+                    // A read leaves the snapshot with the level, but the transaction stays one, and
+                    // 3964 is the transaction's (measured on 2016 SP3 and 2025).
+                    output::Advice::Mcp if number == 3964 => {
+                        "the profile's snapshot = true starts the call in a snapshot transaction; \
+                         use a profile without it, and no SET TRANSACTION ISOLATION LEVEL SNAPSHOT \
+                         in the SQL"
+                    }
+                    output::Advice::Mcp => {
+                        "the profile's snapshot = true starts the call in a snapshot transaction; \
+                         start the SQL with SET TRANSACTION ISOLATION LEVEL READ COMMITTED, in \
+                         place of any SNAPSHOT in it"
+                    }
+                })
+                .map_err(output_failure)?;
+            }
             out.flush().map_err(output_failure)?;
             if counts.batch_failed() {
                 stats.first_failed.get_or_insert(number);
@@ -1812,14 +1866,18 @@ mod tests {
         // before the wrapper transaction begins (and in an --allow-write run, which has no
         // wrapper, all the same).
         assert_eq!(
-            session_setup(10, false, true),
+            session_setup(10, Isolation::ReadCommitted, true),
             "SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; SET ARITHABORT ON; \
              SET CONCAT_NULL_YIELDS_NULL ON; SET QUOTED_IDENTIFIER ON; SET NUMERIC_ROUNDABORT OFF; \
              SET XACT_ABORT OFF; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 10000; \
              SET TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN TRANSACTION;"
         );
-        for read_uncommitted in [false, true] {
-            let setup = session_setup(10, read_uncommitted, true);
+        for isolation in [
+            Isolation::ReadCommitted,
+            Isolation::ReadUncommitted,
+            Isolation::Snapshot,
+        ] {
+            let setup = session_setup(10, isolation, true);
             let off = setup
                 .find("SET XACT_ABORT OFF;")
                 .expect("XACT_ABORT is set");
@@ -1827,9 +1885,11 @@ mod tests {
             assert!(off < begin, "{setup}");
             assert!(!setup.contains("XACT_ABORT ON"), "{setup}");
         }
-        assert!(session_setup(10, false, false).contains(" SET XACT_ABORT OFF; "));
+        assert!(
+            session_setup(10, Isolation::ReadCommitted, false).contains(" SET XACT_ABORT OFF; ")
+        );
         assert_eq!(
-            session_setup(10, false, true),
+            session_setup(10, Isolation::ReadCommitted, true),
             format!(
                 "{ssms} SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 10000; {committed} \
                  BEGIN TRANSACTION;"
@@ -1837,21 +1897,24 @@ mod tests {
         );
         // --allow-write: no wrapper transaction, same defaults, the isolation level included.
         assert_eq!(
-            session_setup(10, false, false),
+            session_setup(10, Isolation::ReadCommitted, false),
             format!("{ssms} SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 10000; {committed}")
         );
         // A changed timeout, and 0 = no limit, which is -1 on the server.
-        assert!(session_setup(3, false, true).contains(" SET LOCK_TIMEOUT 3000; "));
         assert!(
-            session_setup(0, false, false).ends_with(&format!(" SET LOCK_TIMEOUT -1; {committed}"))
+            session_setup(3, Isolation::ReadCommitted, true).contains(" SET LOCK_TIMEOUT 3000; ")
+        );
+        assert!(
+            session_setup(0, Isolation::ReadCommitted, false)
+                .ends_with(&format!(" SET LOCK_TIMEOUT -1; {committed}"))
         );
         assert_eq!(
-            session_setup(2_147_483, false, false),
+            session_setup(2_147_483, Isolation::ReadCommitted, false),
             format!("{ssms} SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 2147483000; {committed}")
         );
         // Dirty reads: after the lock timeout, before the transaction is opened.
         assert_eq!(
-            session_setup(10, true, true),
+            session_setup(10, Isolation::ReadUncommitted, true),
             format!(
                 "{ssms} SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 10000; \
                  SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; BEGIN TRANSACTION;"
@@ -1860,14 +1923,20 @@ mod tests {
         // The isolation level is always set, exactly once, and always before the wrapper:
         // the connection reset doesn't restore it, so a reused connection would otherwise keep
         // whatever level the call before set (`session_setup`).
-        for read_uncommitted in [false, true] {
+        for isolation in [
+            Isolation::ReadCommitted,
+            Isolation::ReadUncommitted,
+            Isolation::Snapshot,
+        ] {
             for wrap in [false, true] {
-                let setup = session_setup(10, read_uncommitted, wrap);
+                let setup = session_setup(10, isolation, wrap);
                 assert_eq!(setup.matches("ISOLATION LEVEL").count(), 1, "{setup}");
-                let level = if read_uncommitted {
-                    "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;"
-                } else {
-                    committed
+                let level = match isolation {
+                    Isolation::ReadCommitted => committed,
+                    Isolation::ReadUncommitted => {
+                        "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;"
+                    }
+                    Isolation::Snapshot => "SET TRANSACTION ISOLATION LEVEL SNAPSHOT;",
                 };
                 let at = setup.find(level).expect("the isolation level is set");
                 if let Some(begin) = setup.find("BEGIN TRANSACTION;") {
@@ -1940,6 +2009,8 @@ mod tests {
             continue_on_error: false,
             reused_session: false,
             alone: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         for (allow_write, check, wrap) in [
             (false, false, true),
@@ -1965,6 +2036,8 @@ mod tests {
                 continue_on_error: true,
                 reused_session: false,
                 alone: false,
+                lock_timeout: 10,
+                snapshot: false,
             }
         );
         // sqlh's own SQL never runs with writes allowed: the wrapper stays (the Phase 3
@@ -1989,6 +2062,8 @@ mod tests {
                 continue_on_error: false,
                 reused_session: false,
                 alone: false,
+                lock_timeout: 10,
+                snapshot: false,
             };
             assert_eq!(policy.application_name(), name, "{policy:?}");
             // A read run alone is still a read-only run's login.

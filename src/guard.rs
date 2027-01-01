@@ -10,6 +10,7 @@
 //!
 //! The guard reduces accidents. It is not a security boundary: database permissions are.
 
+use crate::config;
 use std::borrow::Cow;
 use std::cell::Cell;
 
@@ -24,7 +25,8 @@ pub struct Blocked {
     /// offers it, except for `FLUSH_PROC`, which is no use under a profile that refuses it
     /// (`advice_for`). False too for `wildcard_stats`: that call is no write, so the flag is no
     /// advice for it, though a run with writes allowed skips the classifier and so this check.
-    /// And for `session_state`, which only `sqlh mcp` refuses, where the flag doesn't exist.
+    /// And for `session_state`, which only `sqlh mcp` refuses, where the flag doesn't exist, and
+    /// for `contention`, where something short of writing always does.
     pub lifted_by_write: bool,
     /// What to do short of writing, where there is something (`Use a #temp table`). For a
     /// refusal writing doesn't lift, the advice in `sqlh mcp`, which names no flag.
@@ -120,6 +122,10 @@ pub struct Policy {
     /// isn't known to clear (decision 30(e)). The write classifier reads this, and writes are
     /// never allowed there (`mcp::for_read_tools`).
     pub reused_session: bool,
+    /// The run's lock timeout in seconds, 0 for none: the most the SQL may set (decision 24).
+    pub lock_timeout: u32,
+    /// The run reads under SNAPSHOT (`config::Isolation`), so the SQL may name that level too.
+    pub snapshot: bool,
 }
 
 impl Policy {
@@ -450,17 +456,24 @@ const KEYWORD_MAX: usize = 16;
 /// The words the `match`es on `keyword` act on that the servers don't reserve (measured on both,
 /// DESIGN.md §7). They reserve every other, so with a character beyond ASCII that one is a name,
 /// or their syntax error: it mustn't refuse a read as a write (`Dele<U+0301>te` as an alias) or
-/// turn the note off (`DISTINCT<U+200D>` as one).
+/// turn the note off (`DISTINCT<U+200D>` as one). `HOLDLOCK` is the exception: reserved, but SQL
+/// Server 2025 takes `WITH (HOLDLOCK<U+200D>)` as the hint all the same (2016: error 321).
 const COLLATED: &[&str] = &[
     "CONVERSATION",
     "DISABLE",
     "ENABLE",
+    "HOLDLOCK",
     "MERGE",
     "NEXT",
     "NOLOCK",
     "READUNCOMMITTED",
     "RECEIVE",
+    "REPEATABLEREAD",
     "SEND",
+    "SERIALIZABLE",
+    "TABLOCKX",
+    "UPDLOCK",
+    "XLOCK",
 ];
 
 /// `name` in ASCII upper case, for a `match` on keywords. A word too long to be one gives "", which
@@ -547,6 +560,21 @@ const BLOCKED: &[&str] = &[
     "WAITFOR",
     "WRITETEXT",
 ];
+
+/// The table hints that hold locks past their statement: inside the wrapper, to the run's end
+/// (decision 24, DESIGN.md §7). `TABLOCK` alone isn't one: READ COMMITTED lets its lock go when
+/// the statement finishes (both servers).
+const LOCK_HINTS: &[&str] = &[
+    "HOLDLOCK",
+    "REPEATABLEREAD",
+    "SERIALIZABLE",
+    "TABLOCKX",
+    "UPDLOCK",
+    "XLOCK",
+];
+
+/// The most a run without a lock timeout lets the SQL set, in milliseconds (decision 24).
+const LOCK_TIMEOUT_CAP_MS: i64 = config::DEFAULT_LOCK_TIMEOUT as i64 * 1000;
 
 /// Read-only system procedures that may be executed, each named exactly: a prefix such as
 /// `xp_` would also admit `xp_cmdshell` and `xp_instance_regwrite`. A procedure is here
@@ -1138,6 +1166,83 @@ fn set_of_unknown_state(after: &Lexer<'_>) -> Option<&'static str> {
     }
 }
 
+/// A refusal of what makes other sessions wait or lose (decision 24, command-categories.md §6.4).
+/// `--allow-write` would lift it, but nothing here is a write, so the advice names what to change
+/// instead; `mcp` is that advice where it differs, since a call sets no flag.
+fn contention(line: u32, reason: String, advice: String, mcp: Option<String>) -> Blocked {
+    Blocked {
+        line,
+        reason,
+        advice,
+        lifted_by_write: false,
+        instead: mcp,
+    }
+}
+
+/// The digits of an integer literal, as a number; `None` for any other token, or one too big for
+/// the servers (error 102).
+fn whole_number(token: Option<Token<'_>>) -> Option<i64> {
+    token
+        .filter(|t| t.kind == Kind::Num && t.text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|t| t.text.parse().ok())
+}
+
+/// Where a `SET` names an option that takes a value: what the text gives it.
+enum SetValue<'a> {
+    /// Nothing the servers take as a value: a column's in an `UPDATE` (`=`, `+=`), or their error,
+    /// which sets nothing (`+10`, `(5)`, `-1.0`, `-@n`).
+    None,
+    Number(i64),
+    /// A word, variable or string.
+    Other(Token<'a>),
+}
+
+/// The value at `after`, just past the option's name. Both servers take a `-` apart from its
+/// digits, comments between them included.
+fn set_value<'a>(after: &Lexer<'a>) -> SetValue<'a> {
+    let Some(first) = after.ahead(0) else {
+        return SetValue::None;
+    };
+    if first.kind == Kind::Punct('-') {
+        return whole_number(after.ahead(1)).map_or(SetValue::None, |n| SetValue::Number(-n));
+    }
+    if let Some(n) = whole_number(Some(first)) {
+        return SetValue::Number(n);
+    }
+    match first.kind {
+        Kind::Punct(_) => SetValue::None,
+        _ => SetValue::Other(first),
+    }
+}
+
+/// Moves `at`, just past an option's name in a `SET`, past its value and a comma; false if there
+/// is none. Looser than the servers about the value, whose number can have a sign and start with
+/// a dot (`- .5`, R119), since a value misread here would hide the options after it. Anything in
+/// braces is one: both servers take `{guid '...'}` (R121). What an `UPDATE`'s column has next
+/// (`=`, `+=`, `.x(`) is none.
+fn at_next_in_set_list(at: &mut Lexer<'_>) -> bool {
+    let mut value = false;
+    while let Some(t) = at.next() {
+        match t.kind {
+            Kind::Punct(',') => return value,
+            Kind::Punct('-' | '+' | '.') => {}
+            Kind::Punct('{') => {
+                // A `SET` has a walk of its own, so a batch of open braces is still read once.
+                let mut inside = at.by_ref().take_while(|t| !t.is_word("SET"));
+                if !inside.any(|t| t.kind == Kind::Punct('}')) {
+                    return false;
+                }
+                value = true;
+            }
+            Kind::Punct(_) => return false,
+            Kind::Num => value = true,
+            _ if value => return false,
+            _ => value = true,
+        }
+    }
+    false
+}
+
 /// The key `OPEN`, at `after`, would leave open, if it opens one. The servers take these bare
 /// words only (`OPEN [MASTER] KEY` is a syntax error), and `OPEN [master]` is a cursor's.
 fn open_of_key(after: &Lexer<'_>) -> Option<&'static str> {
@@ -1695,6 +1800,8 @@ fn metered(
         work: &work,
         compile_only: policy.compile_only,
         reused_session: policy.reused_session,
+        lock_timeout: policy.lock_timeout,
+        snapshot: policy.snapshot,
     });
     if work.exceeded() {
         return Err(work.refusal());
@@ -1969,6 +2076,12 @@ fn is_reserved(name: &str) -> bool {
     in_list(STATEMENT_START, name) || in_list(NOT_AN_ALIAS, name)
 }
 
+/// Whether a bare word can be a table's name. `is_reserved` holds a few words that T-SQL doesn't
+/// reserve: both servers read `FROM OUTPUT ([XLOCK])` as a table and its hint.
+fn can_name_a_table(word: &str) -> bool {
+    !is_reserved(word) || in_list(UNRESERVED_STARTS, word) || word.eq_ignore_ascii_case("OUTPUT")
+}
+
 /// Where the scan of `uncommitted_reads` stands in naming a table. Only a table's name or alias
 /// can take a hint without `WITH`, and `name (x)` means something else everywhere else.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2024,6 +2137,11 @@ fn defines_a_module(start: &Lexer<'_>) -> bool {
     } else {
         false
     }
+}
+
+/// The one of `LOCK_HINTS` that `name` spells, as the servers compare hints.
+fn lock_hint(name: &str) -> Option<&'static str> {
+    LOCK_HINTS.iter().find(|hint| spells(name, hint)).copied()
 }
 
 /// What in `sql` asks to read uncommitted data, for the run's note (decision 30(a), DESIGN.md
@@ -2199,6 +2317,10 @@ struct Guard<'a> {
     compile_only: bool,
     /// `Policy::reused_session`.
     reused_session: bool,
+    /// `Policy::lock_timeout`.
+    lock_timeout: u32,
+    /// `Policy::snapshot`.
+    snapshot: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2303,6 +2425,9 @@ impl<'a> Guard<'a> {
         // Whether `before` is a `)` that closed a `TOP (` clause: `DELETE TOP (1) #t` names its
         // target there.
         let mut closed_top = false;
+        // The token before the last `(`, or before the first of several: `t (([XLOCK]))` is a hint
+        // too.
+        let mut opener: Option<Token<'a>> = None;
         while let Some(token) = lex.next() {
             let call_on = stats_call.read(&token);
             let named = before.replace(token);
@@ -2310,6 +2435,9 @@ impl<'a> Guard<'a> {
             match token.kind {
                 Kind::Punct('(') => {
                     depth += 1;
+                    if named.is_none_or(|t| t.kind != Kind::Punct('(')) {
+                        opener = named;
+                    }
                     if let Some(line) = call_on
                         && held.is_none()
                         && let Err(blocked) = check_physical_stats(line, &lex)
@@ -2341,6 +2469,27 @@ impl<'a> Guard<'a> {
                         }
                     }
                     depth = depth.saturating_sub(1);
+                }
+                // Both servers take a quoted hint alone in the parentheses after a table's name
+                // (`WITH ([XLOCK])` is error 102). Whether the name is a table's or a function's
+                // can't be told surely from the text (after a derived table, a join's `ON` or
+                // `APPLY`), so any name counts; a column can be written with its table's.
+                Kind::Quoted
+                    if held.is_none()
+                        && named.is_some_and(|t| t.kind == Kind::Punct('('))
+                        && lex.kind(0) == Some(Kind::Punct(')'))
+                        && opener.is_some_and(|t| match t.kind {
+                            Kind::Word => can_name_a_table(t.name),
+                            kind => matches!(kind, Kind::Quoted | Kind::Temp),
+                        })
+                        && let Some(hint) = lock_hint(token.name) =>
+                {
+                    let column = format!("t.{}", shown(token.text));
+                    let blocked = self.holds_locks(token.line, hint, Some(&column));
+                    if open.is_empty() {
+                        return Err(blocked);
+                    }
+                    hold(&mut held, lex.pos, blocked);
                 }
                 // A write to `#t` is to scratch, but an alias or a CTE can be named so, and a
                 // write through it reaches the table behind it (decision 61).
@@ -2477,8 +2626,11 @@ impl<'a> Guard<'a> {
                 }
             }
             "EXEC" | "EXECUTE" => self.check_exec(line, lex)?,
-            "SET" if self.reused_session => {
-                if let Some(what) = set_of_unknown_state(lex) {
+            "SET" => {
+                self.check_contention_set(line, lex)?;
+                if self.reused_session
+                    && let Some(what) = set_of_unknown_state(lex)
+                {
                     return Err(session_state(line, what));
                 }
             }
@@ -2617,6 +2769,13 @@ impl<'a> Guard<'a> {
                     self.as_written(),
                 ));
             }
+            // Anywhere, not only where a hint goes: a table list is only guessed at from the text
+            // (`uncommitted_reads`), and a missed lock hint blocks other sessions.
+            word if LOCK_HINTS.contains(&word) => {
+                // In brackets alone in parentheses, it is refused again after a name.
+                let column = format!("[{0}], or t.[{0}] in parentheses", shown(token.text));
+                return Err(self.holds_locks(line, word, Some(&column)));
+            }
             word if BLOCKED.contains(&word) => {
                 return Err(Blocked::write(
                     line,
@@ -2639,6 +2798,173 @@ impl<'a> Guard<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The refusal of what holds locks past its statement: `what`, a hint or an isolation level.
+    /// `column` is how to write a hint's word where it is a column's name instead.
+    fn holds_locks(&self, line: u32, what: &str, column: Option<&str>) -> Blocked {
+        let or_column = column.map_or_else(String::new, |written| {
+            format!(
+                " (if it is a column name, write it as {written}; where a column list defines \
+                 it, use another name)"
+            )
+        });
+        let reason = format!(
+            "{what} holds its locks until the run ends, so other sessions wait on them{or_column}"
+        );
+        // Asked for to lock ahead of a write, which a read-only run has none of, or for one
+        // consistent view, which a snapshot gives without locks.
+        let for_writing = ["TABLOCKX", "UPDLOCK", "XLOCK"].contains(&what);
+        if for_writing || self.snapshot {
+            let advice = "Remove it: a read without it releases its locks as it goes";
+            return contention(line, reason, advice.into(), None);
+        }
+        contention(
+            line,
+            reason,
+            "Remove it; if the run needs one consistent view, add --snapshot, in place of any \
+             --read-uncommitted"
+                .into(),
+            Some(
+                "Remove it (snapshot = true in the profile, in place of any read_uncommitted, gives \
+                 one consistent view)"
+                    .into(),
+            ),
+        )
+    }
+
+    /// Refuses a `SET`, at `after`, that makes other sessions wait or lose (decision 24): the
+    /// levels that hold locks, a deadlock priority above LOW, and a longer lock timeout than the
+    /// run's. And SNAPSHOT in a run that hasn't got it, which can only fail.
+    ///
+    /// Both servers take a list of the options that take a value, and apply each in turn:
+    /// `SET DATEFIRST 1, LOCK_TIMEOUT -1` (R117). No other option can stand in one (102, 156, 195).
+    fn check_contention_set(&self, line: u32, after: &Lexer<'a>) -> Result<(), Blocked> {
+        let mut at = after.clone();
+        // A `SET` ends the walk: it has one of its own, so a batch is walked once.
+        while let Some(option) = at
+            .next()
+            .filter(|t| t.kind == Kind::Word && !t.is_word("SET"))
+        {
+            if in_list(&["TRAN", "TRANSACTION"], option.name) {
+                if at.spells(0, "ISOLATION") && at.spells(1, "LEVEL") {
+                    return self.check_isolation(line, &at.after(2));
+                }
+                break;
+            }
+            if option.spells_word("DEADLOCK_PRIORITY") {
+                self.check_deadlock_priority(line, &at)?;
+            } else if option.spells_word("LOCK_TIMEOUT") {
+                self.check_lock_timeout(line, &at)?;
+            }
+            if !at_next_in_set_list(&mut at) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// `check_contention_set`, for the isolation level at `level`.
+    fn check_isolation(&self, line: u32, level: &Lexer<'a>) -> Result<(), Blocked> {
+        const SET: &str = "SET TRANSACTION ISOLATION LEVEL";
+        if level.spells(0, "SERIALIZABLE") {
+            return Err(self.holds_locks(line, &format!("{SET} SERIALIZABLE"), None));
+        }
+        if level.spells(0, "REPEATABLE") && level.word_is(1, "READ") {
+            return Err(self.holds_locks(line, &format!("{SET} REPEATABLE READ"), None));
+        }
+        // The wrapper has begun, under another level, before any of the SQL runs, so the first
+        // table read fails and rolls it back, in whatever database (command-categories.md §10,
+        // item 3).
+        if level.spells(0, "SNAPSHOT") && !self.snapshot {
+            return Err(contention(
+                line,
+                format!(
+                    "{SET} SNAPSHOT can't work inside the run's read-only transaction, which has \
+                     already begun (error 3951)"
+                ),
+                "Rerun with --snapshot, in place of any --read-uncommitted: it sets the level \
+                 before the transaction begins"
+                    .into(),
+                Some(
+                    "Remove it: a call can't set it, only the profile (snapshot = true, in place \
+                     of any read_uncommitted)"
+                        .into(),
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `check_contention_set`, for the priority at `value`.
+    fn check_deadlock_priority(&self, line: u32, value: &Lexer<'a>) -> Result<(), Blocked> {
+        const RAISES: &str = "can make another session the deadlock victim instead of this one";
+        let (shown, why) = match set_value(value) {
+            SetValue::None => return Ok(()),
+            SetValue::Number(-10..=-5) => return Ok(()),
+            SetValue::Other(t) if t.spells_word("LOW") => return Ok(()),
+            SetValue::Number(n) => (n.to_string().into(), RAISES),
+            SetValue::Other(t) if t.kind == Kind::Word => (shown(t.text), RAISES),
+            SetValue::Other(t) => (shown(t.text), "isn't a value sqlh can check"),
+        };
+        Err(contention(
+            line,
+            format!("SET DEADLOCK_PRIORITY {shown} {why}"),
+            "Remove it: the run is already at LOW, and only LOW or -10 to -5 may be set".into(),
+            None,
+        ))
+    }
+
+    /// `check_contention_set`, for the timeout at `value`: a literal up to the run's own, which
+    /// can only make sqlh give up sooner.
+    fn check_lock_timeout(&self, line: u32, value: &Lexer<'a>) -> Result<(), Blocked> {
+        let run_ms = match self.lock_timeout {
+            0 => None,
+            seconds => Some(config::lock_timeout_ms(seconds)),
+        };
+        let cap = run_ms.unwrap_or(LOCK_TIMEOUT_CAP_MS);
+        let within = format!("Set 0 to {cap} (milliseconds)");
+        let (reason, flag) = match set_value(value) {
+            SetValue::None => return Ok(()),
+            SetValue::Number(ms) if (0..=cap).contains(&ms) => return Ok(()),
+            SetValue::Other(t) => {
+                let reason = format!(
+                    "SET LOCK_TIMEOUT {} isn't a number sqlh can check",
+                    shown(t.text)
+                );
+                return Err(contention(line, reason, within, None));
+            }
+            SetValue::Number(ms) if ms < 0 => (
+                format!("SET LOCK_TIMEOUT {ms} would wait for a lock without limit"),
+                0,
+            ),
+            SetValue::Number(ms) => {
+                let most = match run_ms {
+                    Some(_) => format!("the run's lock timeout ({} s)", self.lock_timeout),
+                    None => format!(
+                        "{} s, the most the SQL may set when the run has no lock timeout",
+                        cap / 1000
+                    ),
+                };
+                // Rounded up, so that the SQL passes as it is in the rerun.
+                let seconds = u32::try_from(ms.unsigned_abs().div_ceil(1000)).unwrap_or(u32::MAX);
+                (
+                    format!("SET LOCK_TIMEOUT {ms} would wait longer than {most}"),
+                    if seconds > config::MAX_LOCK_TIMEOUT {
+                        0
+                    } else {
+                        seconds
+                    },
+                )
+            }
+        };
+        let advice = match (flag, run_ms) {
+            (0, None) => "Remove it: the run has no lock timeout already".into(),
+            (0, Some(_)) => format!("{within}, or rerun with --lock-timeout 0 and without it"),
+            (seconds, _) => format!("{within}, or rerun with --lock-timeout {seconds}"),
+        };
+        let mcp = format!("{within}; only the profile's lock_timeout allows more");
+        Err(contention(line, reason, advice, Some(mcp)))
     }
 
     /// A write keyword (`what`, on `line`) whose target follows `lex`. After a `TOP n` or
@@ -4103,6 +4429,8 @@ mod tests {
         writes: false,
         compile_only: false,
         reused_session: false,
+        lock_timeout: 10,
+        snapshot: false,
     };
 
     fn allowed(sql: &str) {
@@ -5021,6 +5349,8 @@ mod tests {
             writes: false,
             compile_only: true,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         let b = check("SET NOEXEC OFF", check_mode).expect_err("refused");
         assert_eq!(
@@ -5172,6 +5502,8 @@ mod tests {
             writes: true,
             compile_only: false,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         assert_eq!(check("EXEC sys.sp_query_store_flush_db", writes), Ok(()));
     }
@@ -6138,11 +6470,15 @@ mod tests {
         writes: false,
         compile_only: false,
         reused_session: true,
+        lock_timeout: 10,
+        snapshot: false,
     };
     const MCP_CHECK: Policy = Policy {
         writes: false,
         compile_only: true,
         reused_session: true,
+        lock_timeout: 10,
+        snapshot: false,
     };
     const STATE_ADVICE: &str = "Run it with the sqlh CLI, whose session ends with the run";
 
@@ -7155,6 +7491,8 @@ mod tests {
                         writes,
                         compile_only,
                         reused_session: false,
+                        lock_timeout: 10,
+                        snapshot: false,
                     };
                     assert_eq!(check(sql, cli), Ok(()), "{sql:?}, {cli:?}");
                 }
@@ -7258,6 +7596,8 @@ mod tests {
                 work: &work,
                 compile_only: false,
                 reused_session: true,
+                lock_timeout: 10,
+                snapshot: false,
             }
             .check_writes();
             assert_eq!(result, Ok(()), "{}", &sql[..20]);
@@ -7265,12 +7605,12 @@ mod tests {
         };
         let n = 100_000;
         for (statement, most) in [
-            ("SET ", 4),
-            ("SET AUTOPILOT = ", 8),
+            ("SET ", 5),
+            ("SET AUTOPILOT = ", 10),
             ("OPEN ", 4),
             ("OPEN MASTER ", 7),
             ("OPEN c\n", 5),
-            ("UPDATE #t SET autopilot = 1\n", 16),
+            ("UPDATE #t SET autopilot = 1\n", 18),
         ] {
             let sql = statement.repeat(n);
             let used = work_in_mcp(&sql);
@@ -7356,6 +7696,8 @@ mod tests {
             writes: false,
             compile_only: true,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         assert_eq!(check(sql, check_only).unwrap_err().reason, STATS_DETAILED);
         for writes in [
@@ -7363,11 +7705,15 @@ mod tests {
                 writes: true,
                 compile_only: false,
                 reused_session: false,
+                lock_timeout: 10,
+                snapshot: false,
             },
             Policy {
                 writes: true,
                 compile_only: true,
                 reused_session: false,
+                lock_timeout: 10,
+                snapshot: false,
             },
         ] {
             assert_eq!(check(sql, writes), Ok(()), "{writes:?}");
@@ -8019,11 +8365,15 @@ mod tests {
             writes: true,
             compile_only: true,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         let check_read_only = Policy {
             writes: false,
             compile_only: true,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         for policy in [check_writes, check_read_only] {
             for sql in [
@@ -8048,6 +8398,8 @@ mod tests {
             writes: true,
             compile_only: false,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         assert_eq!(check("SET NOEXEC OFF; DROP TABLE dbo.T", open), Ok(()));
     }
@@ -8073,6 +8425,8 @@ mod tests {
                     writes: true,
                     compile_only: true,
                     reused_session: false,
+                    lock_timeout: 10,
+                    snapshot: false,
                 },
             );
         }
@@ -8145,6 +8499,8 @@ mod tests {
                     writes: true,
                     compile_only: true,
                     reused_session: false,
+                    lock_timeout: 10,
+                    snapshot: false,
                 },
             );
         }
@@ -8897,6 +9253,8 @@ mod tests {
                     writes: true,
                     compile_only: true,
                     reused_session: false,
+                    lock_timeout: 10,
+                    snapshot: false,
                 }
             )
             .is_err()
@@ -8987,6 +9345,8 @@ mod tests {
                 writes: true,
                 compile_only: true,
                 reused_session: false,
+                lock_timeout: 10,
+                snapshot: false,
             },
         )
         .expect_err("refused");
@@ -9092,6 +9452,8 @@ mod tests {
             work: &work,
             compile_only: false,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         }
         .check_writes();
         work.used.get()
@@ -9143,6 +9505,8 @@ mod tests {
             writes: true,
             compile_only: false,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         assert_eq!(check(&sql, writes), Ok(()));
     }
@@ -9234,6 +9598,8 @@ mod tests {
             writes: true,
             compile_only: false,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         assert_eq!(check_within(&sql, open, 0, 0), Ok(()));
         // --check's NOEXEC search has a budget of its own, and the write classifier another.
@@ -9241,6 +9607,8 @@ mod tests {
             writes: false,
             compile_only: true,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         let sql = "SELECT 1\n".repeat(1_000);
         assert_eq!(check_within(&sql, both, 3_000, 0), Ok(()));
@@ -9589,6 +9957,8 @@ mod tests {
             writes: true,
             compile_only: true,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         for sql in [
             "SELECT 1 --c\rSET NOEXEC OFF SELECT 2",
@@ -9750,11 +10120,15 @@ mod tests {
                 writes: true,
                 compile_only: true,
                 reused_session: false,
+                lock_timeout: 10,
+                snapshot: false,
             },
             Policy {
                 writes: false,
                 compile_only: true,
                 reused_session: false,
+                lock_timeout: 10,
+                snapshot: false,
             },
         ] {
             for sql in [
@@ -10285,6 +10659,8 @@ mod tests {
             writes: true,
             compile_only: true,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         assert!(check(&in_bounds, compile_only).is_err());
         assert_eq!(check(&over, compile_only), Ok(()));
@@ -10357,12 +10733,16 @@ mod tests {
             "CLASSIFICATION",
             "CONVERSATION",
             "COUNTER",
+            "DEADLOCK_PRIORITY",
             "DIALOG",
             "DISABLE",
             "ENABLE",
             "GET",
+            "HOLDLOCK",
             "ISOLATION",
             "LEVEL",
+            "LOCK_TIMEOUT",
+            "LOW",
             "MASTER",
             "MERGE",
             "MOVE",
@@ -10371,17 +10751,24 @@ mod tests {
             "NOLOCK",
             "READUNCOMMITTED",
             "RECEIVE",
+            "REPEATABLE",
+            "REPEATABLEREAD",
             "SEND",
             "SENSITIVITY",
+            "SERIALIZABLE",
             "SHOWPLAN_ALL",
             "SHOWPLAN_TEXT",
             "SHOWPLAN_XML",
             "SIGNATURE",
+            "SNAPSHOT",
             "SYMMETRIC",
+            "TABLOCKX",
             "UNCOMMITTED",
+            "UPDLOCK",
             "USING",
             "VALUE",
             "XACT_ABORT",
+            "XLOCK",
         ];
         let mut doubled = Vec::new();
         for word in SPELLED {
@@ -10753,6 +11140,8 @@ mod tests {
             writes: false,
             compile_only: true,
             reused_session: false,
+            lock_timeout: 10,
+            snapshot: false,
         };
         for (sql, advice) in [
             (
@@ -10969,5 +11358,518 @@ mod tests {
             let sql = nested(outer, "SELECT TOP 1 c FROM t (NOLOCK)");
             assert_eq!(uncommitted_reads(&sql), nolock, "{outer}");
         }
+    }
+
+    const FOR_WRITING: &str = "Remove it: a read without it releases its locks as it goes";
+    const FOR_ONE_VIEW: &str = "Remove it; if the run needs one consistent view, add --snapshot, in \
+                                place of any --read-uncommitted";
+
+    /// The reason a lock hint is refused with, `written` being how the text spells it.
+    fn holds(hint: &str, written: &str) -> String {
+        format!(
+            "{hint} holds its locks until the run ends, so other sessions wait on them (if it is \
+             a column name, write it as [{written}], or t.[{written}] in parentheses; where a \
+             column list defines it, use another name)"
+        )
+    }
+
+    // Decision 24 (command-categories.md §6.4). Each spelling left these locks held after its
+    // statement on SQL Server 2016 SP3 and 2025, but for `HOLDLOCK<U+200D>`, which 2016 refuses.
+    #[test]
+    fn lock_holding_hints_are_refused_wherever_they_stand() {
+        for (hint, advice) in [
+            ("UPDLOCK", FOR_WRITING),
+            ("XLOCK", FOR_WRITING),
+            ("TABLOCKX", FOR_WRITING),
+            ("HOLDLOCK", FOR_ONE_VIEW),
+            ("SERIALIZABLE", FOR_ONE_VIEW),
+            ("REPEATABLEREAD", FOR_ONE_VIEW),
+        ] {
+            for written in [
+                hint.to_owned(),
+                hint.to_lowercase(),
+                format!("{hint}\u{200D}"),
+            ] {
+                for sql in [
+                    format!("SELECT *\nFROM t WITH ({written})"),
+                    format!("SELECT *\nFROM t a WITH (ROWLOCK, {written})"),
+                    format!("SELECT *\nFROM t ({written})"),
+                    format!("SELECT *\nFROM t a ({written})"),
+                    format!("INSERT INTO #t SELECT a\nFROM t WITH ({written})"),
+                    format!("MERGE INTO #t\nWITH ({written}) AS d USING t ON 1 = 1"),
+                    // A name, which the reason says how to write.
+                    format!("SELECT 1\nAS {written}"),
+                ] {
+                    let b = blocked(&sql);
+                    assert_eq!(b.line, 2, "{sql:?}");
+                    assert_eq!(b.reason, holds(hint, &written), "{sql:?}");
+                    assert_eq!(b.advice, advice, "{sql:?}");
+                    assert!(!b.lifted_by_write);
+                }
+            }
+            // Quoted, it is the hint only alone in the parentheses after a table's name, and any
+            // name could be a table's.
+            for quoted in [
+                format!("[{hint}]"),
+                format!("[{hint} ]"),
+                format!("\"{hint}\""),
+                format!("[{hint}\u{200D}]"),
+                format!("[\u{200D}{hint}]"),
+                format!("[\u{218}{hint}]"),
+            ] {
+                for sql in [
+                    format!("SELECT * FROM t ({quoted})"),
+                    format!("SELECT * FROM t (({quoted}))"),
+                    format!("SELECT * FROM [t]({quoted})"),
+                    format!("SELECT * FROM #t ({quoted})"),
+                    format!("SELECT * FROM (SELECT 1 AS x) AS d, dbo.t ({quoted})"),
+                    format!("SELECT * FROM (VALUES (1)) AS v(x), t ({quoted})"),
+                    format!("SELECT * FROM a JOIN b ON a.x = b.x, t ({quoted})"),
+                    format!("SELECT * FROM a CROSS APPLY t ({quoted})"),
+                    // Words the guard's lists hold and T-SQL doesn't reserve.
+                    format!("SELECT * FROM GET ({quoted})"),
+                    format!("SELECT * FROM dbo.move ({quoted})"),
+                    format!("SELECT * FROM Output ({quoted})"),
+                    format!("SELECT * FROM THROW ({quoted})"),
+                    // A function's argument or a column list, which reads the same.
+                    format!("SELECT * FROM a CROSS APPLY f({quoted})"),
+                    format!("INSERT INTO #t ({quoted}) SELECT 1"),
+                    format!("SELECT * FROM a, dbo.t ({quoted})"),
+                    format!("SELECT * FROM a JOIN dbo.t ({quoted}) ON 1 = 1"),
+                    format!("SELECT * FROM (t ({quoted}) JOIN b ON 1 = 1)"),
+                ] {
+                    let b = blocked(&sql);
+                    assert_eq!(
+                        b.reason,
+                        format!(
+                            "{hint} holds its locks until the run ends, so other sessions wait \
+                             on them (if it is a column name, write it as t.{}; where a column \
+                             list defines it, use another name)",
+                            shown(&quoted)
+                        ),
+                        "{sql:?}"
+                    );
+                    assert_eq!(b.advice, advice, "{sql:?}");
+                }
+                for sql in [
+                    format!("SELECT {quoted} FROM t WHERE ({quoted}) = 1"),
+                    format!("SELECT a, MAX(t.{quoted}) FROM t GROUP BY a, ({quoted})"),
+                    format!("SELECT a FROM t WHERE 1 IN ({quoted})"),
+                    format!("SELECT dbo.f(1, {quoted}), dbo.f(1, ({quoted})) FROM t"),
+                    format!("INSERT INTO #t (#t.{quoted}) SELECT 1"),
+                    format!("SELECT 1 AS {quoted}"),
+                    format!("SELECT * FROM {quoted}"),
+                ] {
+                    allowed(&sql);
+                }
+            }
+            allowed(&format!("SELECT '{hint}' -- {hint}\n/* {hint} */"));
+        }
+        // The first that is a hint, past one that isn't, and on its own line.
+        let b = blocked("SELECT MAX(t.[XLOCK])\nFROM t ([UPDLOCK])");
+        assert_eq!(b.line, 2);
+        assert!(b.reason.starts_with("UPDLOCK holds"), "{}", b.reason);
+        // These let their locks go with the statement, or take none.
+        for sql in [
+            "SELECT * FROM t WITH (TABLOCK)",
+            "SELECT * FROM t WITH (READPAST, ROWLOCK)",
+            "SELECT * FROM t WITH (NOLOCK)",
+            "SELECT * FROM t WITH (PAGLOCK, NOWAIT, READCOMMITTEDLOCK)",
+            "SELECT * FROM t WITH (SNAPSHOT)",
+            "INSERT INTO #t WITH (TABLOCK) SELECT a FROM t",
+            "SELECT snapshot, repeatable FROM t",
+        ] {
+            allowed(sql);
+        }
+    }
+
+    #[test]
+    fn isolation_levels_that_hold_locks_are_refused_and_snapshot_is_the_runs() {
+        const SET: &str = "SET TRANSACTION ISOLATION LEVEL";
+        let snapshot_run = Policy {
+            snapshot: true,
+            ..READ_ONLY
+        };
+        for (sql, level) in [
+            (
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                "SERIALIZABLE",
+            ),
+            (
+                "set tran isolation level serializable; SELECT 1",
+                "SERIALIZABLE",
+            ),
+            (
+                "SET TRAN ISOLATION LEVEL SERIALIZABLE\u{200D}",
+                "SERIALIZABLE",
+            ),
+            (
+                "SET TRAN ISOLATION\u{200D} LEVEL\u{200D} SERIALIZABLE",
+                "SERIALIZABLE",
+            ),
+            (
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                "REPEATABLE READ",
+            ),
+            (
+                "SET TRAN ISOLATION LEVEL REPEATABLE\u{200D} /* a */ read",
+                "REPEATABLE READ",
+            ),
+        ] {
+            let b = blocked(sql);
+            let reason = format!(
+                "{SET} {level} holds its locks until the run ends, so other sessions wait on them"
+            );
+            assert_eq!(b.reason, reason, "{sql:?}");
+            assert_eq!(b.advice, FOR_ONE_VIEW, "{sql:?}");
+            assert_eq!(
+                b.advice_for(Some(&WritesOff::Mcp)),
+                "Remove it (snapshot = true in the profile, in place of any read_uncommitted, gives \
+                 one consistent view)"
+            );
+            // Under SNAPSHOT already, there is no flag to add.
+            let b = check(sql, snapshot_run).expect_err("refused");
+            assert_eq!((b.reason, b.advice), (reason, FOR_WRITING.to_owned()));
+        }
+        for sql in [
+            "SET TRANSACTION ISOLATION LEVEL SNAPSHOT",
+            "SET TRAN ISOLATION LEVEL snapshot\u{200D}",
+        ] {
+            let b = blocked(sql);
+            assert_eq!(
+                b.reason,
+                "SET TRANSACTION ISOLATION LEVEL SNAPSHOT can't work inside the run's read-only \
+                 transaction, which has already begun (error 3951)"
+            );
+            let advice = "Rerun with --snapshot, in place of any --read-uncommitted: it sets the \
+                          level before the transaction begins";
+            assert_eq!(b.advice, advice);
+            assert_eq!(b.advice_for(Some(&WritesOff::Profile("p".into()))), advice);
+            assert_eq!(
+                b.advice_for(Some(&WritesOff::Mcp)),
+                "Remove it: a call can't set it, only the profile (snapshot = true, in place of \
+                 any read_uncommitted)"
+            );
+            // The rerun the advice asks for takes the same SQL.
+            assert_eq!(check(sql, snapshot_run), Ok(()));
+        }
+        for sql in [
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+        ] {
+            allowed(sql);
+            assert_eq!(check(sql, snapshot_run), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_deadlock_priority_above_low_is_refused() {
+        // Each kept the session at -5 or below on both servers.
+        for value in [
+            "LOW",
+            "low",
+            "LOW\u{200D}",
+            "-5",
+            "-10",
+            "- 5",
+            "-/* a */7",
+            "-05",
+        ] {
+            allowed(&format!("SET DEADLOCK_PRIORITY {value}; SELECT 1"));
+        }
+        const RAISES: &str = "can make another session the deadlock victim instead of this one";
+        const UNREAD: &str = "isn't a value sqlh can check";
+        for (value, shown, why) in [
+            ("NORMAL", "NORMAL", RAISES),
+            ("HIGH", "HIGH", RAISES),
+            ("-4", "-4", RAISES),
+            ("- 4", "-4", RAISES),
+            ("0", "0", RAISES),
+            ("10", "10", RAISES),
+            ("@p", "@p", UNREAD),
+            ("'HIGH'", "'HIGH'", UNREAD),
+            ("N'HIGH'", "N'HIGH'", UNREAD),
+            ("[HIGH]", "[HIGH]", UNREAD),
+            // Past -10 is the servers' error; LOW quoted is LOW, but the rule asks for the word.
+            ("-11", "-11", RAISES),
+            ("'LOW'", "'LOW'", UNREAD),
+        ] {
+            for option in [
+                "DEADLOCK_PRIORITY",
+                "deadlock_priority",
+                "DEADLOCK\u{200D}_PRIORITY",
+            ] {
+                let b = blocked(&format!("SELECT 1\nSET {option} {value}"));
+                assert_eq!(b.line, 2);
+                assert_eq!(b.reason, format!("SET DEADLOCK_PRIORITY {shown} {why}"));
+                let advice =
+                    "Remove it: the run is already at LOW, and only LOW or -10 to -5 may be set";
+                assert_eq!(b.advice, advice);
+                assert_eq!(b.advice_for(Some(&WritesOff::Mcp)), advice);
+            }
+        }
+    }
+
+    #[test]
+    fn a_lock_timeout_is_allowed_up_to_the_runs_own() {
+        let run = |seconds| Policy {
+            lock_timeout: seconds,
+            ..READ_ONLY
+        };
+        let set = |value: &str, seconds| {
+            check(&format!("SET LOCK_TIMEOUT {value}"), run(seconds)).map_err(|b| {
+                (
+                    b.reason.clone(),
+                    b.advice.clone(),
+                    b.advice_for(Some(&WritesOff::Mcp)),
+                )
+            })
+        };
+        for (value, seconds) in [
+            ("0", 10),
+            ("10000", 10),
+            ("007", 10),
+            ("-0", 10),
+            ("99SELECT 1", 10),
+            ("3000", 3),
+            ("30000", 30),
+            ("2147483000", 2_147_483),
+            // No lock timeout: 10 s is the most.
+            ("10000", 0),
+        ] {
+            assert_eq!(set(value, seconds), Ok(()), "{value} in {seconds} s");
+        }
+        for (value, seconds, reason, advice, mcp) in [
+            (
+                "30000",
+                10,
+                "SET LOCK_TIMEOUT 30000 would wait longer than the run's lock timeout (10 s)",
+                "Set 0 to 10000 (milliseconds), or rerun with --lock-timeout 30",
+                "Set 0 to 10000 (milliseconds); only the profile's lock_timeout allows more",
+            ),
+            (
+                "3001",
+                3,
+                "SET LOCK_TIMEOUT 3001 would wait longer than the run's lock timeout (3 s)",
+                "Set 0 to 3000 (milliseconds), or rerun with --lock-timeout 4",
+                "Set 0 to 3000 (milliseconds); only the profile's lock_timeout allows more",
+            ),
+            (
+                "2147483647",
+                10,
+                "SET LOCK_TIMEOUT 2147483647 would wait longer than the run's lock timeout (10 s)",
+                "Set 0 to 10000 (milliseconds), or rerun with --lock-timeout 0 and without it",
+                "Set 0 to 10000 (milliseconds); only the profile's lock_timeout allows more",
+            ),
+            (
+                "10001",
+                0,
+                "SET LOCK_TIMEOUT 10001 would wait longer than 10 s, the most the SQL may set \
+                 when the run has no lock timeout",
+                "Set 0 to 10000 (milliseconds), or rerun with --lock-timeout 11",
+                "Set 0 to 10000 (milliseconds); only the profile's lock_timeout allows more",
+            ),
+            (
+                "- /* a */ 1",
+                10,
+                "SET LOCK_TIMEOUT -1 would wait for a lock without limit",
+                "Set 0 to 10000 (milliseconds), or rerun with --lock-timeout 0 and without it",
+                "Set 0 to 10000 (milliseconds); only the profile's lock_timeout allows more",
+            ),
+            (
+                "-1",
+                0,
+                "SET LOCK_TIMEOUT -1 would wait for a lock without limit",
+                "Remove it: the run has no lock timeout already",
+                "Set 0 to 10000 (milliseconds); only the profile's lock_timeout allows more",
+            ),
+            (
+                "@t",
+                10,
+                "SET LOCK_TIMEOUT @t isn't a number sqlh can check",
+                "Set 0 to 10000 (milliseconds)",
+                "Set 0 to 10000 (milliseconds)",
+            ),
+        ] {
+            assert_eq!(
+                set(value, seconds),
+                Err((reason.into(), advice.into(), mcp.into())),
+                "{value} in {seconds} s"
+            );
+        }
+        assert!(check("SET lock_timeout\u{200D} 99999", READ_ONLY).is_err());
+    }
+
+    // R117: both servers apply each option of a list (2016 SP3 and 2025), so each is checked; the
+    // ones that pass are what they refuse whole (102, 156, 195), or a column's.
+    #[test]
+    fn a_contention_setting_is_found_anywhere_in_a_set_list() {
+        for before in [
+            "DEADLOCK_PRIORITY LOW",
+            "DEADLOCK_PRIORITY - /* a */ 5",
+            "LOCK_TIMEOUT 500",
+            "DATEFIRST 1",
+            "DATEFIRST @d",
+            "DATEFORMAT mdy",
+            "LANGUAGE us_english",
+            "LANGUAGE N'us_english'",
+            "LANGUAGE [us_english]",
+            "CONTEXT_INFO 0x",
+            "FIPS_FLAGGER 'ENTRY'",
+            "QUERY_GOVERNOR_COST_LIMIT -1",
+            "QUERY_GOVERNOR_COST_LIMIT 1.5",
+            "QUERY_GOVERNOR_COST_LIMIT 1.",
+            "QUERY_GOVERNOR_COST_LIMIT .5",
+            "QUERY_GOVERNOR_COST_LIMIT - /* a */ .5",
+            "CONTEXT_INFO .5e1",
+            "CONTEXT_INFO $.5",
+            "CONTEXT_INFO -\u{20AC}.5",
+            "CONTEXT_INFO $-5",
+            "CONTEXT_INFO {guid '6F9619FF-8B86-D011-B42D-00C04FC964FF'}",
+            "CONTEXT_INFO { /* a */ GUID N'6F9619FF-8B86-D011-B42D-00C04FC964FF' }",
+            "DATEFIRST 1, DATEFORMAT mdy, LANGUAGE us_english",
+        ] {
+            for (option, reason) in [
+                ("LOCK_TIMEOUT 99999", "SET LOCK_TIMEOUT 99999 would"),
+                ("lock_timeout\u{200D} -1", "SET LOCK_TIMEOUT -1 would"),
+                ("DEADLOCK_PRIORITY HIGH", "SET DEADLOCK_PRIORITY HIGH can"),
+                (
+                    "DATEFIRST 3, DEADLOCK_PRIORITY 5",
+                    "SET DEADLOCK_PRIORITY 5 can",
+                ),
+            ] {
+                let sql = format!("SET {before}, {option} SELECT 1");
+                assert!(blocked(&sql).reason.starts_with(reason), "{sql:?}");
+            }
+            allowed(&format!(
+                "SET {before}, LOCK_TIMEOUT 500, DEADLOCK_PRIORITY -7 SELECT 1"
+            ));
+        }
+        for sql in [
+            "SET DATEFIRST 1 SELECT session_id, lock_timeout, deadlock_priority FROM dbo.T",
+            "SET NOCOUNT ON SELECT session_id, lock_timeout FROM dbo.T",
+            "UPDATE #t SET a = 1, lock_timeout = 99999",
+            "UPDATE #t SET a.b = 1, lock_timeout = 99999",
+            "UPDATE #t SET a -= .5, lock_timeout = 99999",
+            "UPDATE #t SET a.modify('delete /x'), lock_timeout = 99999",
+            "SET DATEFIRST 1, [LOCK_TIMEOUT] 99999",
+        ] {
+            allowed(sql);
+        }
+    }
+
+    #[test]
+    fn a_batch_of_set_lists_takes_linear_work() {
+        let per_byte = |sql: String| {
+            let work = Work::new(&sql, WORK_BASE, WORK_PER_BYTE);
+            let guard = Guard {
+                sql: &sql,
+                work: &work,
+                compile_only: false,
+                reused_session: false,
+                lock_timeout: 10,
+                snapshot: false,
+            };
+            assert_eq!(guard.check_writes(), Ok(()));
+            assert!(!work.exceeded());
+            work.used.get() as f64 / sql.len() as f64
+        };
+        for list in [
+            "DATEFIRST 1, ",
+            "SET 1, ",
+            "SET, ",
+            "DATEFIRST SET, ",
+            "a - . 1 1 + ",
+            "SET a . ",
+            "SET a { ",
+            "a {b}, ",
+        ] {
+            let of = |n: usize| per_byte(format!("SET {}DATEFIRST 1", list.repeat(n)));
+            let (small, large) = (of(100), of(10_000));
+            assert!(large < small * 1.1, "{list:?}: {small} {large}");
+        }
+    }
+
+    // What a refusal says to write instead is let through (R108, R110).
+    #[test]
+    fn what_a_lock_refusal_advises_passes() {
+        for (sql, fixed) in [
+            ("SELECT XLOCK FROM t", "SELECT [XLOCK] FROM t"),
+            ("SELECT 1 AS XLOCK", "SELECT 1 AS [XLOCK]"),
+            ("SELECT MAX(XLOCK) FROM t", "SELECT MAX(t.[XLOCK]) FROM t"),
+            ("SELECT MAX([XLOCK]) FROM t", "SELECT MAX(t.[XLOCK]) FROM t"),
+            (
+                "WITH c([XLOCK]) AS (SELECT 1) SELECT * FROM c",
+                "WITH c(x) AS (SELECT 1) SELECT x AS [XLOCK] FROM c",
+            ),
+            (
+                "SELECT * FROM (VALUES (1)) AS v(XLOCK)",
+                "SELECT * FROM (VALUES (1)) AS v(x)",
+            ),
+        ] {
+            let b = blocked(sql);
+            assert!(b.reason.starts_with("XLOCK holds"), "{sql:?}");
+            allowed(fixed);
+        }
+        let snapshot_run = Policy {
+            snapshot: true,
+            ..READ_ONLY
+        };
+        let held = "SELECT * FROM t WITH (HOLDLOCK)";
+        assert_eq!(blocked(held).advice, FOR_ONE_VIEW);
+        assert!(check(held, snapshot_run).is_err(), "the flag alone");
+        assert_eq!(check("SELECT * FROM t", snapshot_run), Ok(()));
+    }
+
+    // Each is a column's, or an error on both servers that sets nothing (102, 195).
+    #[test]
+    fn what_only_looks_like_a_contention_setting_passes() {
+        for sql in [
+            "UPDATE #t SET lock_timeout = 99999, deadlock_priority = 10",
+            "UPDATE #t SET deadlock_priority += 10",
+            "UPDATE #t SET lock_timeout -= 1",
+            "UPDATE @t SET lock_timeout.x = 1",
+            "SELECT lock_timeout, deadlock_priority FROM dbo.T",
+            "SELECT @@LOCK_TIMEOUT",
+            "SET [LOCK_TIMEOUT] 99999",
+            "SET NOCOUNT, LOCK_TIMEOUT 99999",
+            "SET LOCK_TIMEOUT",
+            "SET LOCK_TIMEOUT -1.0",
+            "SET LOCK_TIMEOUT -0x1",
+            "SET DEADLOCK_PRIORITY +10",
+            "SET DEADLOCK_PRIORITY -4e0",
+            "SELECT 'SET LOCK_TIMEOUT -1' -- SET DEADLOCK_PRIORITY HIGH",
+        ] {
+            allowed(sql);
+        }
+    }
+
+    // A refusal under an open `TOP (` waits for its clause, as the others do, and the earliest
+    // keyword's comes first.
+    #[test]
+    fn a_contention_refusal_takes_its_place_in_the_text() {
+        let first = |sql: &str| blocked(sql).reason;
+        assert_eq!(
+            first("DELETE TOP (SELECT 1 FROM t ([XLOCK])) FROM dbo.T"),
+            "DELETE dbo.T would write"
+        );
+        for sql in [
+            "DELETE TOP (SELECT 1 FROM t ([XLOCK])) FROM #t",
+            "SELECT * FROM t ([XLOCK]); DELETE dbo.T",
+        ] {
+            assert!(first(sql).starts_with("XLOCK holds"), "{sql:?}");
+        }
+        assert!(first("SET LOCK_TIMEOUT -1; DELETE dbo.T").starts_with("SET LOCK_TIMEOUT -1"));
+        // Under --check too: a refused write is refused there as well.
+        let under_check = Policy {
+            compile_only: true,
+            ..READ_ONLY
+        };
+        assert!(check("SELECT * FROM t WITH (XLOCK)", under_check).is_err());
+        let writes = Policy {
+            writes: true,
+            ..READ_ONLY
+        };
+        assert_eq!(check("SELECT * FROM t WITH (XLOCK)", writes), Ok(()));
     }
 }

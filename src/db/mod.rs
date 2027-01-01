@@ -3341,16 +3341,19 @@ pub(crate) mod fake_server {
         }
     }
 
-    /// The answer to a login SQL Server refuses: ERROR (`AA | length u16 LE | number i32 LE |
-    /// state | class | message US_VARCHAR | server B_VARCHAR | procedure B_VARCHAR | line i32
-    /// LE`, the lengths in characters), error 18456 of class 14, and a final DONE with the error
-    /// bit (0x02).
+    /// The answer to a login SQL Server refuses: error 18456 of class 14.
     fn login_refused() -> Vec<u8> {
+        error(18456, 14, "Login failed for user 'fake'.")
+    }
+
+    /// The answer to a batch that fails: ERROR (`AA | length u16 LE | number i32 LE | state |
+    /// class | message US_VARCHAR | server B_VARCHAR | procedure B_VARCHAR | line i32 LE`, the
+    /// lengths in characters), of state 1 on line 1, and a final DONE with the error bit (0x02).
+    pub(crate) fn error(number: i32, class: u8, message: &str) -> Vec<u8> {
         let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
-        let message = "Login failed for user 'fake'.";
         let mut body = Vec::new();
-        body.extend(18456i32.to_le_bytes());
-        body.extend([1, 14]);
+        body.extend(number.to_le_bytes());
+        body.extend([1, class]);
         body.extend(
             u16::try_from(message.encode_utf16().count())
                 .unwrap()
@@ -4924,7 +4927,7 @@ mod spike {
             );
             // sqlh's session setup, as a read-only call sends it after the reset: it sets the
             // level, and the reset after it leaves a state equal to a fresh login's again.
-            let setup = crate::run::session_setup(settings.lock_timeout, false, true);
+            let setup = crate::run::session_setup(settings.lock_timeout, settings.isolation, true);
             run(
                 &mut s,
                 "sqlh's session setup",

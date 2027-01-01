@@ -69,6 +69,47 @@ pub fn lock_timeout_ms(seconds: u32) -> i64 {
     }
 }
 
+/// The isolation level a run reads under (DESIGN.md §4.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Isolation {
+    #[default]
+    ReadCommitted,
+    /// `--read-uncommitted`, or a profile's `read_uncommitted = true`.
+    ReadUncommitted,
+    /// `--snapshot`, or a profile's `snapshot = true`.
+    Snapshot,
+}
+
+/// The level that `opts`' flags and `profile` ask for in a read-only run. A flag that turns one
+/// level on wins over the other in the profile, as any flag wins over its key.
+pub fn isolation(opts: &Opts, profile: &Profile) -> Result<Isolation, Failure> {
+    match (opts.read_uncommitted, opts.snapshot) {
+        (Some(true), Some(true)) => {
+            return Err(Failure::usage(
+                "--snapshot can't be used with --read-uncommitted: a run reads under one \
+                 isolation level. Drop one of the two",
+            ));
+        }
+        (Some(true), _) => return Ok(Isolation::ReadUncommitted),
+        (_, Some(true)) => return Ok(Isolation::Snapshot),
+        _ => {}
+    }
+    let on = |flag: Option<bool>, key: Option<bool>| flag.or(key).unwrap_or(false);
+    match (
+        on(opts.read_uncommitted, profile.read_uncommitted),
+        on(opts.snapshot, profile.snapshot),
+    ) {
+        (true, true) => Err(Failure::usage(format!(
+            "profile {} has both read_uncommitted = true and snapshot = true, and a run reads \
+             under one isolation level: turn one off, as in sqlh profiles add {0} --snapshot=false",
+            profile.name
+        ))),
+        (true, false) => Ok(Isolation::ReadUncommitted),
+        (false, true) => Ok(Isolation::Snapshot),
+        (false, false) => Ok(Isolation::ReadCommitted),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthKind {
     Windows,
@@ -149,6 +190,8 @@ pub struct Profile {
     pub lock_timeout: Option<u32>,
     /// Read without shared locks in read-only runs; ignored when writes are allowed.
     pub read_uncommitted: Option<bool>,
+    /// Read under SNAPSHOT isolation in read-only runs; ignored when writes are allowed.
+    pub snapshot: Option<bool>,
     /// Count every row that is not shown, however long it takes (DESIGN.md §4.4).
     pub exact_count: Option<bool>,
 }
@@ -567,9 +610,8 @@ pub struct Settings {
     pub writes_off: Option<crate::guard::WritesOff>,
     /// Seconds a statement waits for a lock; 0 means no limit.
     pub lock_timeout: u32,
-    /// Whether reads run under READ UNCOMMITTED: asked for by `--read-uncommitted` or the
-    /// profile, and never when writes are allowed.
-    pub read_uncommitted: bool,
+    /// What the session setup sets; READ COMMITTED whenever writes are allowed.
+    pub isolation: Isolation,
     /// Whether hidden rows are all counted: asked for by `--exact-count` or the profile. Runs
     /// that can write count exactly whatever this says (decided in `main`, with the input).
     pub exact_count: bool,
@@ -589,6 +631,16 @@ pub struct Sources<'a> {
 }
 
 pub fn resolve(opts: &Opts) -> Result<Settings, Failure> {
+    from_machine(|sources| resolve_with(opts, sources))
+}
+
+/// `resolve`, with the profile those settings came from: a second reading of the file could find
+/// it edited (R109).
+pub fn resolve_profile(opts: &Opts) -> Result<(Settings, Option<Profile>), Failure> {
+    from_machine(|sources| resolve_profile_with(opts, sources))
+}
+
+fn from_machine<T>(resolve: impl FnOnce(&Sources) -> T) -> T {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     // Once this run holds the lock, a load must not try to take it again for the migration.
     let locked = std::cell::Cell::new(false);
@@ -598,15 +650,12 @@ pub fn resolve(opts: &Opts) -> Result<Settings, Failure> {
         locked.set(true);
         Ok(Some(lock))
     };
-    resolve_with(
-        opts,
-        &Sources {
-            var: &var,
-            load: &load,
-            password: &credman::read,
-            lock: &take,
-        },
-    )
+    resolve(&Sources {
+        var: &var,
+        load: &load,
+        password: &credman::read,
+        lock: &take,
+    })
 }
 
 /// Why one reading of the profile didn't give settings.
@@ -630,8 +679,16 @@ impl From<Failure> for Attempt {
 /// which waits for the edit to finish, and reads both again (R20). If they still don't fit,
 /// an edit was cut short, and the run fails with how to repair it.
 pub fn resolve_with(opts: &Opts, sources: &Sources) -> Result<Settings, Failure> {
+    resolve_profile_with(opts, sources).map(|(settings, _)| settings)
+}
+
+/// `resolve_with`, with the profile the settings came from.
+pub fn resolve_profile_with(
+    opts: &Opts,
+    sources: &Sources,
+) -> Result<(Settings, Option<Profile>), Failure> {
     let name = match attempt(opts, sources) {
-        Ok(settings) => return Ok(settings),
+        Ok(resolved) => return Ok(resolved),
         Err(Attempt::Failed(failure)) => return Err(failure),
         Err(Attempt::Mismatch(name)) => name,
     };
@@ -642,7 +699,7 @@ pub fn resolve_with(opts: &Opts, sources: &Sources) -> Result<Settings, Failure>
         ))
     })?;
     match attempt(opts, sources) {
-        Ok(settings) => Ok(settings),
+        Ok(resolved) => Ok(resolved),
         Err(Attempt::Failed(failure)) => Err(failure),
         Err(Attempt::Mismatch(name)) => Err(Failure::usage(format!(
             "profile {name}'s stored password was stored for another server, login or \
@@ -652,7 +709,7 @@ pub fn resolve_with(opts: &Opts, sources: &Sources) -> Result<Settings, Failure>
     }
 }
 
-fn attempt(opts: &Opts, sources: &Sources) -> Result<Settings, Attempt> {
+fn attempt(opts: &Opts, sources: &Sources) -> Result<(Settings, Option<Profile>), Attempt> {
     let env = sources.var;
     let named = opts.profile.clone().or_else(|| env("SQLH_PROFILE"));
     let server_given = opts.server.is_some() || env("SQLCMDSERVER").is_some();
@@ -747,14 +804,45 @@ fn attempt(opts: &Opts, sources: &Sources) -> Result<Settings, Attempt> {
         })
         .into());
     }
-    let read_uncommitted = !allow_write
-        && opts
-            .read_uncommitted
-            .or(p.read_uncommitted)
-            .unwrap_or(false);
+    // An in-SQL SNAPSHOT works in a run that can write, since it has no wrapper transaction.
+    if allow_write && opts.snapshot == Some(true) {
+        const INSTEAD: &str = "Start the SQL with SET TRANSACTION ISOLATION LEVEL SNAPSHOT instead";
+        // A command's SQL is sqlh's own and only reads, so no SET can go in it.
+        let command = opts.command.is_some();
+        return Err(Failure::usage(if policy == WritePolicy::Allow && command {
+            // Under another profile an --allow-write still stands.
+            let and = if opts.allow_write {
+                "drop --allow-write and "
+            } else {
+                ""
+            };
+            format!(
+                "--snapshot applies to read-only runs, and profile {} has write_policy = \
+                 \"allow\". Drop --snapshot, or {and}use a profile whose write_policy is \
+                 \"flag\" or \"deny\"",
+                p.name
+            )
+        } else if command {
+            "--snapshot can't be used with --allow-write. Drop one of the two".to_owned()
+        } else if opts.allow_write {
+            format!("--snapshot applies to read-only runs, not with --allow-write. {INSTEAD}")
+        } else {
+            format!(
+                "--snapshot applies to read-only runs, and profile {} has write_policy = \
+                 \"allow\", so this run can write. {INSTEAD}",
+                p.name
+            )
+        })
+        .into());
+    }
+    let isolation = if allow_write {
+        Isolation::ReadCommitted
+    } else {
+        isolation(opts, &p)?
+    };
     let defaults = Limits::default();
     let query_timeout = opts.query_timeout.or(p.query_timeout).unwrap_or(60);
-    Ok(Settings {
+    let settings = Settings {
         connect: ConnectOptions {
             server,
             database: opts
@@ -793,10 +881,11 @@ fn attempt(opts: &Opts, sources: &Sources) -> Result<Settings, Attempt> {
             .lock_timeout
             .or(p.lock_timeout)
             .unwrap_or(DEFAULT_LOCK_TIMEOUT),
-        read_uncommitted,
+        isolation,
         exact_count: opts.exact_count.or(p.exact_count).unwrap_or(false),
-        profile: profile.map(|p| p.name),
-    })
+        profile: profile.as_ref().map(|p| p.name.clone()),
+    };
+    Ok((settings, profile))
 }
 
 /// The profile's stored credential, else SQLCMDPASSWORD. A stored password is only ever sent
@@ -972,6 +1061,7 @@ fn parse(text: &str) -> Result<Config, String> {
                 );
             }
             "read_uncommitted" => p.read_uncommitted = Some(value.boolean(key).map_err(err)?),
+            "snapshot" => p.snapshot = Some(value.boolean(key).map_err(err)?),
             "exact_count" => p.exact_count = Some(value.boolean(key).map_err(err)?),
             _ => return Err(err(format!("unknown key {key} in [profiles.{}]", p.name))),
         }
@@ -1052,6 +1142,9 @@ fn render(config: &Config) -> String {
         }
         if let Some(v) = p.read_uncommitted {
             let _ = writeln!(out, "read_uncommitted = {v}");
+        }
+        if let Some(v) = p.snapshot {
+            let _ = writeln!(out, "snapshot = {v}");
         }
         if let Some(v) = p.exact_count {
             let _ = writeln!(out, "exact_count = {v}");
@@ -1178,6 +1271,7 @@ mod tests {
                     max_cell: Some(1000),
                     lock_timeout: Some(0),
                     read_uncommitted: Some(true),
+                    snapshot: Some(false),
                     exact_count: Some(true),
                 },
                 Profile {
@@ -2133,7 +2227,9 @@ mod tests {
         // Decision 7: READ UNCOMMITTED is opt-in, for read-only runs only.
         #[test]
         fn read_uncommitted_is_opt_in_and_for_read_only_runs() {
-            let dirty = |opts: &Opts| resolve_in(opts, DIRTY, &[]).unwrap().read_uncommitted;
+            let dirty = |opts: &Opts| {
+                resolve_in(opts, DIRTY, &[]).unwrap().isolation == Isolation::ReadUncommitted
+            };
             let with = |name: &str, flag: Option<bool>, allow_write: bool| Opts {
                 read_uncommitted: flag,
                 allow_write,
@@ -2209,6 +2305,98 @@ mod tests {
                 ..with_profile("dirty")
             };
             assert!(resolve_in(&off, DIRTY, &[]).is_ok());
+        }
+
+        // Decision 24: SNAPSHOT is asked for as READ UNCOMMITTED is, and a run has one level.
+        #[test]
+        fn snapshot_is_opt_in_for_read_only_runs_and_excludes_read_uncommitted() {
+            const PROFILES: &str = "[profiles.plain]\nserver = \"srv\"\nauth = \"windows\"\n\
+                                    [profiles.dirty]\nserver = \"srv\"\nauth = \"windows\"\nread_uncommitted = true\n\
+                                    [profiles.snap]\nserver = \"srv\"\nauth = \"windows\"\nsnapshot = true\n\
+                                    [profiles.both]\nserver = \"srv\"\nauth = \"windows\"\nread_uncommitted = true\nsnapshot = true\n\
+                                    [profiles.writer]\nserver = \"srv\"\nauth = \"windows\"\nsnapshot = true\nwrite_policy = \"allow\"\n";
+            use Isolation::*;
+            let level = |name: &str, dirty, snapshot, allow_write| {
+                let opts = Opts {
+                    read_uncommitted: dirty,
+                    snapshot,
+                    allow_write,
+                    ..with_profile(name)
+                };
+                resolve_in(&opts, PROFILES, &[])
+                    .map(|settings| settings.isolation)
+                    .map_err(|refused| {
+                        assert_eq!(refused.exit, crate::error::Exit::Usage);
+                        refused.message
+                    })
+            };
+            let (on, off) = (Some(true), Some(false));
+            for (name, dirty, snapshot, expected) in [
+                ("plain", None, None, ReadCommitted),
+                ("plain", None, on, Snapshot),
+                ("plain", off, on, Snapshot),
+                ("snap", None, None, Snapshot),
+                ("snap", None, off, ReadCommitted),
+                // The flag's level wins over the profile's other one.
+                ("snap", on, None, ReadUncommitted),
+                ("dirty", None, on, Snapshot),
+                ("dirty", None, off, ReadUncommitted),
+                ("both", off, None, Snapshot),
+                ("both", None, off, ReadUncommitted),
+                ("both", off, off, ReadCommitted),
+                ("both", None, on, Snapshot),
+            ] {
+                assert_eq!(
+                    level(name, dirty, snapshot, false),
+                    Ok(expected),
+                    "{name} {dirty:?} {snapshot:?}"
+                );
+            }
+            // Saved, it doesn't apply to a run that can write.
+            assert_eq!(level("snap", None, None, true), Ok(ReadCommitted));
+            assert_eq!(level("writer", None, None, false), Ok(ReadCommitted));
+            assert_eq!(level("both", None, None, true), Ok(ReadCommitted));
+            for (name, dirty, snapshot, allow_write, message) in [
+                (
+                    "plain",
+                    on,
+                    on,
+                    false,
+                    "--snapshot can't be used with --read-uncommitted: a run reads under one \
+                     isolation level. Drop one of the two",
+                ),
+                (
+                    "both",
+                    None,
+                    None,
+                    false,
+                    "profile both has both read_uncommitted = true and snapshot = true, and a run \
+                     reads under one isolation level: turn one off, as in sqlh profiles add both \
+                     --snapshot=false",
+                ),
+                (
+                    "plain",
+                    None,
+                    on,
+                    true,
+                    "--snapshot applies to read-only runs, not with --allow-write. Start the SQL \
+                     with SET TRANSACTION ISOLATION LEVEL SNAPSHOT instead",
+                ),
+                (
+                    "writer",
+                    None,
+                    on,
+                    false,
+                    "--snapshot applies to read-only runs, and profile writer has write_policy = \
+                     \"allow\", so this run can write. Start the SQL with SET TRANSACTION \
+                     ISOLATION LEVEL SNAPSHOT instead",
+                ),
+            ] {
+                assert_eq!(
+                    level(name, dirty, snapshot, allow_write),
+                    Err(message.to_owned())
+                );
+            }
         }
 
         #[test]

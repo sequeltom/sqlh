@@ -205,12 +205,21 @@ fn add(name: &str, opts: &Opts, out: &mut Out, store: &dyn Store) -> Result<(), 
         max_cell: opts.max_cell.or(base.max_cell),
         lock_timeout: opts.lock_timeout.or(base.lock_timeout),
         read_uncommitted: opts.read_uncommitted.or(base.read_uncommitted),
+        snapshot: opts.snapshot.or(base.snapshot),
         exact_count: opts.exact_count.or(base.exact_count),
     };
     let server = profile
         .server
         .clone()
         .ok_or_else(|| Failure::usage("profiles add needs -S server"))?;
+    // Before the password is asked for or anything is saved: a run with both levels on is refused.
+    if profile.read_uncommitted == Some(true) && profile.snapshot == Some(true) {
+        return Err(Failure::usage(format!(
+            "profile {name} would have both read_uncommitted = true and snapshot = true, and a \
+             run reads under one isolation level. Nothing was saved; repeat the command with \
+             --snapshot=false or --read-uncommitted=false"
+        )));
+    }
     // Before the password is asked for or anything is saved: a run with this server would be
     // refused anyway (DESIGN.md §4.2).
     check_server(&server).map_err(|reason| Failure::usage(format!("-S {reason}")))?;
@@ -403,6 +412,11 @@ fn list(out: &mut Out, search: Option<&str>) -> Result<(usize, usize), Failure> 
             nullable: false,
         },
         Column {
+            name: "snapshot".into(),
+            type_name: "bit".into(),
+            nullable: false,
+        },
+        Column {
             name: "exact_count".into(),
             type_name: "bit".into(),
             nullable: false,
@@ -436,6 +450,7 @@ fn list(out: &mut Out, search: Option<&str>) -> Result<(usize, usize), Failure> 
                 // What a run with this profile gets, so an unset key shows its default.
                 Value::Int(p.lock_timeout.unwrap_or(DEFAULT_LOCK_TIMEOUT).into()),
                 Value::Int(p.read_uncommitted.unwrap_or(false).into()),
+                Value::Int(p.snapshot.unwrap_or(false).into()),
                 Value::Int(p.exact_count.unwrap_or(false).into()),
                 text(&p.description),
             ])?;
