@@ -542,8 +542,8 @@ pub(crate) struct Accounting {
     stopped_batches: usize,
     /// The batches whose stopped count cancelled the rest (decision 45), by number.
     cut_batches: Vec<usize>,
-    /// The batch being run failed for running under SNAPSHOT (`NOT_UNDER_SNAPSHOT`).
-    batch_not_under_snapshot: bool,
+    /// The error the batch being run got for running under SNAPSHOT (`NOT_UNDER_SNAPSHOT`).
+    batch_not_under_snapshot: Option<u32>,
 }
 
 /// The errors of SQL that SNAPSHOT isolation doesn't allow: the database doesn't allow snapshots
@@ -566,7 +566,7 @@ impl Accounting {
         self.batch_stopped = false;
         self.batch_number = number;
         self.batch_later_statements = later_statements;
-        self.batch_not_under_snapshot = false;
+        self.batch_not_under_snapshot = None;
     }
 
     /// Whether the batch being run reported an error (severity 11 or more).
@@ -627,7 +627,9 @@ impl BatchSink for Counted<'_> {
         self.out.error(error)?;
         self.counts.errors += 1;
         self.counts.batch_max_severity = self.counts.batch_max_severity.max(error.severity);
-        self.counts.batch_not_under_snapshot |= NOT_UNDER_SNAPSHOT.contains(&error.number);
+        if NOT_UNDER_SNAPSHOT.contains(&error.number) {
+            self.counts.batch_not_under_snapshot = Some(error.number);
+        }
         Ok(())
     }
 }
@@ -1344,19 +1346,26 @@ pub(crate) async fn run_opened(
             out.end_batch(started.elapsed().as_millis())
                 .map_err(output_failure)?;
             // The server's advice is ALTER DATABASE; the reader's way out is another level.
-            if settings.isolation == Isolation::Snapshot && counts.batch_not_under_snapshot {
+            if settings.isolation == Isolation::Snapshot
+                && let Some(number) = counts.batch_not_under_snapshot
+            {
                 out.note(match settings.limits.advice {
                     output::Advice::Cli => {
                         "the run read under snapshot isolation (--snapshot, or the profile's \
                          snapshot = true); rerun with --snapshot=false, and without any SET \
                          TRANSACTION ISOLATION LEVEL SNAPSHOT in the SQL"
                     }
+                    // A read leaves the snapshot with the level, but the transaction stays one, and
+                    // 3964 is the transaction's (measured on 2016 SP3 and 2025).
+                    output::Advice::Mcp if number == 3964 => {
+                        "the profile's snapshot = true starts the call in a snapshot transaction; \
+                         use a profile without it, and no SET TRANSACTION ISOLATION LEVEL SNAPSHOT \
+                         in the SQL"
+                    }
                     output::Advice::Mcp => {
-                        // A read leaves the snapshot with the level, but the transaction stays
-                        // one, and 3964 is the transaction's (measured on 2016 SP3 and 2025).
-                        "the profile's snapshot = true starts every call in a snapshot \
-                         transaction; for error 3952, start the SQL with SET TRANSACTION ISOLATION \
-                         LEVEL READ COMMITTED; for 3964, use a profile without it"
+                        "the profile's snapshot = true starts the call in a snapshot transaction; \
+                         start the SQL with SET TRANSACTION ISOLATION LEVEL READ COMMITTED, in \
+                         place of any SNAPSHOT in it"
                     }
                 })
                 .map_err(output_failure)?;

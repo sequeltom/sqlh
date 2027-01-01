@@ -806,18 +806,24 @@ fn attempt(opts: &Opts, sources: &Sources) -> Result<(Settings, Option<Profile>)
     }
     // An in-SQL SNAPSHOT works in a run that can write, since it has no wrapper transaction.
     if allow_write && opts.snapshot == Some(true) {
-        // A command's SQL is sqlh's own, so there is nothing to start with a SET.
-        let instead = if opts.command.is_some() {
-            "Use a profile whose write_policy is \"flag\" or \"deny\", or drop --snapshot"
-        } else {
-            "Start the SQL with SET TRANSACTION ISOLATION LEVEL SNAPSHOT instead"
-        };
-        return Err(Failure::usage(if opts.allow_write {
-            format!("--snapshot applies to read-only runs, not with --allow-write. {instead}")
+        const INSTEAD: &str = "Start the SQL with SET TRANSACTION ISOLATION LEVEL SNAPSHOT instead";
+        // A command's SQL is sqlh's own and only reads, so no SET can go in it.
+        let command = opts.command.is_some();
+        return Err(Failure::usage(if policy == WritePolicy::Allow && command {
+            format!(
+                "--snapshot applies to read-only runs, and profile {} has write_policy = \
+                 \"allow\". Drop --snapshot, or use a profile whose write_policy is \"flag\" or \
+                 \"deny\"",
+                p.name
+            )
+        } else if command {
+            "--snapshot can't be used with --allow-write. Drop one of the two".to_owned()
+        } else if opts.allow_write {
+            format!("--snapshot applies to read-only runs, not with --allow-write. {INSTEAD}")
         } else {
             format!(
                 "--snapshot applies to read-only runs, and profile {} has write_policy = \
-                 \"allow\", so this run can write. {instead}",
+                 \"allow\", so this run can write. {INSTEAD}",
                 p.name
             )
         })

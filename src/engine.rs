@@ -2543,17 +2543,20 @@ mod tests {
     // setting, gets no note.
     #[test]
     fn a_read_the_snapshot_level_fails_says_where_the_level_came_from() {
-        const MCP: &str = "-- note: the profile's snapshot = true starts every call in a \
-                           snapshot transaction; for error 3952, start the SQL with SET \
-                           TRANSACTION ISOLATION LEVEL READ COMMITTED; for 3964, use a profile \
-                           without it\n";
+        const MCP_READ: &str = "-- note: the profile's snapshot = true starts the call in a \
+                                snapshot transaction; start the SQL with SET TRANSACTION ISOLATION \
+                                LEVEL READ COMMITTED, in place of any SNAPSHOT in it\n";
+        const MCP_DDL: &str = "-- note: the profile's snapshot = true starts the call in a \
+                               snapshot transaction; use a profile without it, and no SET \
+                               TRANSACTION ISOLATION LEVEL SNAPSHOT in the SQL\n";
         const CLI: &str = "-- note: the run read under snapshot isolation (--snapshot, or the \
                            profile's snapshot = true); rerun with --snapshot=false, and without \
                            any SET TRANSACTION ISOLATION LEVEL SNAPSHOT in the SQL\n";
         for (isolation, number, advice, note) in [
-            (Isolation::Snapshot, 3952, Advice::Mcp, MCP),
-            (Isolation::Snapshot, 3964, Advice::Mcp, MCP),
+            (Isolation::Snapshot, 3952, Advice::Mcp, MCP_READ),
+            (Isolation::Snapshot, 3964, Advice::Mcp, MCP_DDL),
             (Isolation::Snapshot, 3952, Advice::Cli, CLI),
+            (Isolation::Snapshot, 3964, Advice::Cli, CLI),
             (Isolation::Snapshot, 208, Advice::Mcp, ""),
             (Isolation::ReadCommitted, 3952, Advice::Mcp, ""),
         ] {

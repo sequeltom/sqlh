@@ -4686,9 +4686,12 @@ fn snapshot_with_writes_or_dirty_reads_is_a_usage_error() {
         &run(sqlh()
             .args(["--profile", "writer", "--snapshot", "tables"])
             .env("SQLH_CONFIG", &config)),
-        "--snapshot applies to read-only runs, and profile writer has write_policy = \"allow\", \
-         so this run can write. Use a profile whose write_policy is \"flag\" or \"deny\", or drop \
-         --snapshot",
+        "--snapshot applies to read-only runs, and profile writer has write_policy = \"allow\". \
+         Drop --snapshot, or use a profile whose write_policy is \"flag\" or \"deny\"",
+    );
+    refused(
+        &sqlh_args(&[DEAD, &["--snapshot", "--allow-write", "tables"]].concat()),
+        "--snapshot can't be used with --allow-write. Drop one of the two",
     );
 }
 
@@ -4707,8 +4710,8 @@ fn sql_that_holds_locks_is_refused() {
     assert_eq!(
         refused(&[], "SELECT a\nFROM dbo.t WITH (UPDLOCK)"),
         "-- blocked: line 2: UPDLOCK holds its locks until the run ends, so other sessions wait \
-         on them (if it is a column name, write it as [UPDLOCK], or t.[UPDLOCK] in parentheses); \
-         nothing was run. Remove it: a read without it releases its locks as it goes\n"
+         on them (if it is a column name, write it as [UPDLOCK], or t.[UPDLOCK] in parentheses; \
+         where a column list defines it, use another name); nothing was run. Remove it: a read without it releases its locks as it goes\n"
     );
     let snapshot = "SET TRANSACTION ISOLATION LEVEL SNAPSHOT; SELECT 1";
     assert_eq!(
@@ -9446,7 +9449,7 @@ mod live {
     #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
     fn a_set_list_sets_each_of_its_options() {
         let (p, db) = target();
-        let list = "SET DATEFIRST 1, LOCK_TIMEOUT 99999, DEADLOCK_PRIORITY HIGH";
+        let list = "SET QUERY_GOVERNOR_COST_LIMIT .5, LOCK_TIMEOUT 99999, DEADLOCK_PRIORITY HIGH";
         let r = live(&p, &db, &["-Q", list]);
         assert_eq!(r.code, 5, "{}", r.stdout);
         let sql = format!(
@@ -16744,9 +16747,9 @@ mod live {
             assert!(
                 text.contains("-- error 3964 ")
                     && text.contains(
-                        "\n-- note: the profile's snapshot = true starts every call in a \
-                         snapshot transaction; for error 3952, start the SQL with SET TRANSACTION \
-                         ISOLATION LEVEL READ COMMITTED; for 3964, use a profile without it\n"
+                        "\n-- note: the profile's snapshot = true starts the call in a snapshot \
+                         transaction; use a profile without it, and no SET TRANSACTION ISOLATION \
+                         LEVEL SNAPSHOT in the SQL\n"
                     ),
                 "{text}"
             );
@@ -16762,7 +16765,8 @@ mod live {
                 split_status(&text).0,
                 "-- blocked: line 1: HOLDLOCK holds its locks until the run ends, so other \
                  sessions wait on them (if it is a column name, write it as [HOLDLOCK], or \
-                 t.[HOLDLOCK] in parentheses); nothing was run. Remove it: a read without it releases its locks as it goes\n"
+                 t.[HOLDLOCK] in parentheses; where a column list defines it, use another name); \
+                 nothing was run. Remove it: a read without it releases its locks as it goes\n"
             );
             let (code, _, stderr) = mcp.finish();
             assert_eq!(code, 0, "{stderr}");

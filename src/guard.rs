@@ -1215,6 +1215,25 @@ fn set_value<'a>(after: &Lexer<'a>) -> SetValue<'a> {
     }
 }
 
+/// Moves `at`, just past an option's name in a `SET`, past its value and a comma; false if there
+/// is none. Looser than the servers about the value, whose number can have a sign and start with
+/// a dot (`- .5`, R119), since a value misread here would hide the options after it. What an
+/// `UPDATE`'s column has next (`=`, `+=`, `.x(`) is none.
+fn at_next_in_set_list(at: &mut Lexer<'_>) -> bool {
+    let mut value = false;
+    for t in at.by_ref() {
+        match t.kind {
+            Kind::Punct(',') => return value,
+            Kind::Punct('-' | '+' | '.') => {}
+            Kind::Punct(_) => return false,
+            Kind::Num => value = true,
+            _ if value => return false,
+            _ => value = true,
+        }
+    }
+    false
+}
+
 /// The key `OPEN`, at `after`, would leave open, if it opens one. The servers take these bare
 /// words only (`OPEN [MASTER] KEY` is a syntax error), and `OPEN [master]` is a cursor's.
 fn open_of_key(after: &Lexer<'_>) -> Option<&'static str> {
@@ -2456,10 +2475,7 @@ impl<'a> Guard<'a> {
                         })
                         && let Some(hint) = lock_hint(token.name) =>
                 {
-                    let column = format!(
-                        "t.{}, or use another name where a column list defines it",
-                        shown(token.text)
-                    );
+                    let column = format!("t.{}", shown(token.text));
                     let blocked = self.holds_locks(token.line, hint, Some(&column));
                     if open.is_empty() {
                         return Err(blocked);
@@ -2779,7 +2795,10 @@ impl<'a> Guard<'a> {
     /// `column` is how to write a hint's word where it is a column's name instead.
     fn holds_locks(&self, line: u32, what: &str, column: Option<&str>) -> Blocked {
         let or_column = column.map_or_else(String::new, |written| {
-            format!(" (if it is a column name, write it as {written})")
+            format!(
+                " (if it is a column name, write it as {written}; where a column list defines \
+                 it, use another name)"
+            )
         });
         let reason = format!(
             "{what} holds its locks until the run ends, so other sessions wait on them{or_column}"
@@ -2794,10 +2813,12 @@ impl<'a> Guard<'a> {
         contention(
             line,
             reason,
-            "Remove it, and add --snapshot if the run needs one consistent view".into(),
+            "Remove it; if the run needs one consistent view, add --snapshot, in place of any \
+             --read-uncommitted"
+                .into(),
             Some(
-                "Remove it (snapshot = true in the profile gives one consistent view without \
-                 locks)"
+                "Remove it (snapshot = true in the profile, in place of any read_uncommitted, gives \
+                 one consistent view)"
                     .into(),
             ),
         )
@@ -2827,13 +2848,7 @@ impl<'a> Guard<'a> {
             } else if option.spells_word("LOCK_TIMEOUT") {
                 self.check_lock_timeout(line, &at)?;
             }
-            let value = match at.next() {
-                Some(t) if t.kind == Kind::Punct('-') => at.next(),
-                value => value,
-            };
-            if value.is_none_or(|t| matches!(t.kind, Kind::Punct(_)))
-                || at.next().is_none_or(|t| t.kind != Kind::Punct(','))
-            {
+            if !at_next_in_set_list(&mut at) {
                 break;
             }
         }
@@ -11331,13 +11346,15 @@ mod tests {
     }
 
     const FOR_WRITING: &str = "Remove it: a read without it releases its locks as it goes";
-    const FOR_ONE_VIEW: &str = "Remove it, and add --snapshot if the run needs one consistent view";
+    const FOR_ONE_VIEW: &str = "Remove it; if the run needs one consistent view, add --snapshot, in \
+                                place of any --read-uncommitted";
 
     /// The reason a lock hint is refused with, `written` being how the text spells it.
     fn holds(hint: &str, written: &str) -> String {
         format!(
             "{hint} holds its locks until the run ends, so other sessions wait on them (if it is \
-             a column name, write it as [{written}], or t.[{written}] in parentheses)"
+             a column name, write it as [{written}], or t.[{written}] in parentheses; where a \
+             column list defines it, use another name)"
         )
     }
 
@@ -11411,8 +11428,8 @@ mod tests {
                         b.reason,
                         format!(
                             "{hint} holds its locks until the run ends, so other sessions wait \
-                             on them (if it is a column name, write it as t.{}, or use another \
-                             name where a column list defines it)",
+                             on them (if it is a column name, write it as t.{}; where a column \
+                             list defines it, use another name)",
                             shown(&quoted)
                         ),
                         "{sql:?}"
@@ -11492,8 +11509,8 @@ mod tests {
             assert_eq!(b.advice, FOR_ONE_VIEW, "{sql:?}");
             assert_eq!(
                 b.advice_for(Some(&WritesOff::Mcp)),
-                "Remove it (snapshot = true in the profile gives one consistent view without \
-                 locks)"
+                "Remove it (snapshot = true in the profile, in place of any read_uncommitted, gives \
+                 one consistent view)"
             );
             // Under SNAPSHOT already, there is no flag to add.
             let b = check(sql, snapshot_run).expect_err("refused");
@@ -11684,6 +11701,13 @@ mod tests {
             "FIPS_FLAGGER 'ENTRY'",
             "QUERY_GOVERNOR_COST_LIMIT -1",
             "QUERY_GOVERNOR_COST_LIMIT 1.5",
+            "QUERY_GOVERNOR_COST_LIMIT 1.",
+            "QUERY_GOVERNOR_COST_LIMIT .5",
+            "QUERY_GOVERNOR_COST_LIMIT - /* a */ .5",
+            "CONTEXT_INFO .5e1",
+            "CONTEXT_INFO $.5",
+            "CONTEXT_INFO -\u{20AC}.5",
+            "CONTEXT_INFO $-5",
             "DATEFIRST 1, DATEFORMAT mdy, LANGUAGE us_english",
         ] {
             for (option, reason) in [
@@ -11706,6 +11730,9 @@ mod tests {
             "SET DATEFIRST 1 SELECT session_id, lock_timeout, deadlock_priority FROM dbo.T",
             "SET NOCOUNT ON SELECT session_id, lock_timeout FROM dbo.T",
             "UPDATE #t SET a = 1, lock_timeout = 99999",
+            "UPDATE #t SET a.b = 1, lock_timeout = 99999",
+            "UPDATE #t SET a -= .5, lock_timeout = 99999",
+            "UPDATE #t SET a.modify('delete /x'), lock_timeout = 99999",
             "SET DATEFIRST 1, [LOCK_TIMEOUT] 99999",
         ] {
             allowed(sql);
@@ -11728,7 +11755,14 @@ mod tests {
             assert!(!work.exceeded());
             work.used.get() as f64 / sql.len() as f64
         };
-        for list in ["DATEFIRST 1, ", "SET 1, ", "SET, ", "DATEFIRST SET, "] {
+        for list in [
+            "DATEFIRST 1, ",
+            "SET 1, ",
+            "SET, ",
+            "DATEFIRST SET, ",
+            "a - . 1 1 + ",
+            "SET a . ",
+        ] {
             let of = |n: usize| per_byte(format!("SET {}DATEFIRST 1", list.repeat(n)));
             let (small, large) = (of(100), of(10_000));
             assert!(large < small * 1.1, "{list:?}: {small} {large}");
@@ -11746,6 +11780,10 @@ mod tests {
             (
                 "WITH c([XLOCK]) AS (SELECT 1) SELECT * FROM c",
                 "WITH c(x) AS (SELECT 1) SELECT x AS [XLOCK] FROM c",
+            ),
+            (
+                "SELECT * FROM (VALUES (1)) AS v(XLOCK)",
+                "SELECT * FROM (VALUES (1)) AS v(x)",
             ),
         ] {
             let b = blocked(sql);
