@@ -810,10 +810,16 @@ fn attempt(opts: &Opts, sources: &Sources) -> Result<(Settings, Option<Profile>)
         // A command's SQL is sqlh's own and only reads, so no SET can go in it.
         let command = opts.command.is_some();
         return Err(Failure::usage(if policy == WritePolicy::Allow && command {
+            // Under another profile an --allow-write still stands.
+            let and = if opts.allow_write {
+                "drop --allow-write and "
+            } else {
+                ""
+            };
             format!(
                 "--snapshot applies to read-only runs, and profile {} has write_policy = \
-                 \"allow\". Drop --snapshot, or use a profile whose write_policy is \"flag\" or \
-                 \"deny\"",
+                 \"allow\". Drop --snapshot, or {and}use a profile whose write_policy is \
+                 \"flag\" or \"deny\"",
                 p.name
             )
         } else if command {

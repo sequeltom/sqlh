@@ -4690,6 +4690,20 @@ fn snapshot_with_writes_or_dirty_reads_is_a_usage_error() {
          Drop --snapshot, or use a profile whose write_policy is \"flag\" or \"deny\"",
     );
     refused(
+        &run(sqlh()
+            .args([
+                "--profile",
+                "writer",
+                "--allow-write",
+                "--snapshot",
+                "tables",
+            ])
+            .env("SQLH_CONFIG", &config)),
+        "--snapshot applies to read-only runs, and profile writer has write_policy = \"allow\". \
+         Drop --snapshot, or drop --allow-write and use a profile whose write_policy is \"flag\" \
+         or \"deny\"",
+    );
+    refused(
         &sqlh_args(&[DEAD, &["--snapshot", "--allow-write", "tables"]].concat()),
         "--snapshot can't be used with --allow-write. Drop one of the two",
     );
@@ -4718,7 +4732,8 @@ fn sql_that_holds_locks_is_refused() {
         refused(&[], snapshot),
         "-- blocked: line 1: SET TRANSACTION ISOLATION LEVEL SNAPSHOT can't work inside the \
          run's read-only transaction, which has already begun (error 3951); nothing was run. \
-         Rerun with --snapshot, which sets it before the transaction begins\n"
+         Rerun with --snapshot, in place of any --read-uncommitted: it sets the level before the \
+         transaction begins\n"
     );
     // The cap is the run's own timeout, and the flag named is one that lets the SQL through.
     let waits = "SET LOCK_TIMEOUT 20500; SELECT 1";
@@ -9444,21 +9459,26 @@ mod live {
         assert!(r.stdout.contains("-- error 3964 "), "{}", r.stdout);
     }
 
-    // R117: why the guard reads a SET list whole.
+    // R117, R121: why the guard reads a SET list whole, a value in braces included.
     #[test]
     #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
     fn a_set_list_sets_each_of_its_options() {
         let (p, db) = target();
-        let list = "SET QUERY_GOVERNOR_COST_LIMIT .5, LOCK_TIMEOUT 99999, DEADLOCK_PRIORITY HIGH";
-        let r = live(&p, &db, &["-Q", list]);
-        assert_eq!(r.code, 5, "{}", r.stdout);
-        let sql = format!(
-            "{list}; SELECT lock_timeout, deadlock_priority FROM sys.dm_exec_sessions WHERE \
-             session_id = @@SPID"
-        );
-        let r = live(&p, &db, &["--allow-write", "-Q", &sql]);
-        assert_eq!(r.code, 0, "{}", r.stdout);
-        assert!(r.stdout.contains("\n99999\t5\n"), "{}", r.stdout);
+        for first in [
+            "QUERY_GOVERNOR_COST_LIMIT .5",
+            "CONTEXT_INFO {guid '6F9619FF-8B86-D011-B42D-00C04FC964FF'}",
+        ] {
+            let list = format!("SET {first}, LOCK_TIMEOUT 99999, DEADLOCK_PRIORITY HIGH");
+            let r = live(&p, &db, &["-Q", &list]);
+            assert_eq!(r.code, 5, "{}", r.stdout);
+            let sql = format!(
+                "{list}; SELECT lock_timeout, deadlock_priority FROM sys.dm_exec_sessions WHERE \
+                 session_id = @@SPID"
+            );
+            let r = live(&p, &db, &["--allow-write", "-Q", &sql]);
+            assert_eq!(r.code, 0, "{}", r.stdout);
+            assert!(r.stdout.contains("\n99999\t5\n"), "{}", r.stdout);
+        }
     }
 
     // Decision 24: what makes the guard refuse a quoted lock hint after any name (DESIGN.md §7).

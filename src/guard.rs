@@ -1217,14 +1217,23 @@ fn set_value<'a>(after: &Lexer<'a>) -> SetValue<'a> {
 
 /// Moves `at`, just past an option's name in a `SET`, past its value and a comma; false if there
 /// is none. Looser than the servers about the value, whose number can have a sign and start with
-/// a dot (`- .5`, R119), since a value misread here would hide the options after it. What an
-/// `UPDATE`'s column has next (`=`, `+=`, `.x(`) is none.
+/// a dot (`- .5`, R119), since a value misread here would hide the options after it. Anything in
+/// braces is one: both servers take `{guid '...'}` (R121). What an `UPDATE`'s column has next
+/// (`=`, `+=`, `.x(`) is none.
 fn at_next_in_set_list(at: &mut Lexer<'_>) -> bool {
     let mut value = false;
-    for t in at.by_ref() {
+    while let Some(t) = at.next() {
         match t.kind {
             Kind::Punct(',') => return value,
             Kind::Punct('-' | '+' | '.') => {}
+            Kind::Punct('{') => {
+                // A `SET` has a walk of its own, so a batch of open braces is still read once.
+                let mut inside = at.by_ref().take_while(|t| !t.is_word("SET"));
+                if !inside.any(|t| t.kind == Kind::Punct('}')) {
+                    return false;
+                }
+                value = true;
+            }
             Kind::Punct(_) => return false,
             Kind::Num => value = true,
             _ if value => return false,
@@ -2874,8 +2883,14 @@ impl<'a> Guard<'a> {
                     "{SET} SNAPSHOT can't work inside the run's read-only transaction, which has \
                      already begun (error 3951)"
                 ),
-                "Rerun with --snapshot, which sets it before the transaction begins".into(),
-                Some("Remove it: a call can't set it, only the profile (snapshot = true)".into()),
+                "Rerun with --snapshot, in place of any --read-uncommitted: it sets the level \
+                 before the transaction begins"
+                    .into(),
+                Some(
+                    "Remove it: a call can't set it, only the profile (snapshot = true, in place \
+                     of any read_uncommitted)"
+                        .into(),
+                ),
             ));
         }
         Ok(())
@@ -11526,12 +11541,14 @@ mod tests {
                 "SET TRANSACTION ISOLATION LEVEL SNAPSHOT can't work inside the run's read-only \
                  transaction, which has already begun (error 3951)"
             );
-            let advice = "Rerun with --snapshot, which sets it before the transaction begins";
+            let advice = "Rerun with --snapshot, in place of any --read-uncommitted: it sets the \
+                          level before the transaction begins";
             assert_eq!(b.advice, advice);
             assert_eq!(b.advice_for(Some(&WritesOff::Profile("p".into()))), advice);
             assert_eq!(
                 b.advice_for(Some(&WritesOff::Mcp)),
-                "Remove it: a call can't set it, only the profile (snapshot = true)"
+                "Remove it: a call can't set it, only the profile (snapshot = true, in place of \
+                 any read_uncommitted)"
             );
             // The rerun the advice asks for takes the same SQL.
             assert_eq!(check(sql, snapshot_run), Ok(()));
@@ -11708,6 +11725,8 @@ mod tests {
             "CONTEXT_INFO $.5",
             "CONTEXT_INFO -\u{20AC}.5",
             "CONTEXT_INFO $-5",
+            "CONTEXT_INFO {guid '6F9619FF-8B86-D011-B42D-00C04FC964FF'}",
+            "CONTEXT_INFO { /* a */ GUID N'6F9619FF-8B86-D011-B42D-00C04FC964FF' }",
             "DATEFIRST 1, DATEFORMAT mdy, LANGUAGE us_english",
         ] {
             for (option, reason) in [
@@ -11762,6 +11781,8 @@ mod tests {
             "DATEFIRST SET, ",
             "a - . 1 1 + ",
             "SET a . ",
+            "SET a { ",
+            "a {b}, ",
         ] {
             let of = |n: usize| per_byte(format!("SET {}DATEFIRST 1", list.repeat(n)));
             let (small, large) = (of(100), of(10_000));

@@ -2552,17 +2552,26 @@ mod tests {
         const CLI: &str = "-- note: the run read under snapshot isolation (--snapshot, or the \
                            profile's snapshot = true); rerun with --snapshot=false, and without \
                            any SET TRANSACTION ISOLATION LEVEL SNAPSHOT in the SQL\n";
-        for (isolation, number, advice, note) in [
-            (Isolation::Snapshot, 3952, Advice::Mcp, MCP_READ),
-            (Isolation::Snapshot, 3964, Advice::Mcp, MCP_DDL),
-            (Isolation::Snapshot, 3952, Advice::Cli, CLI),
-            (Isolation::Snapshot, 3964, Advice::Cli, CLI),
-            (Isolation::Snapshot, 208, Advice::Mcp, ""),
-            (Isolation::ReadCommitted, 3952, Advice::Mcp, ""),
+        for (isolation, numbers, advice, note) in [
+            (Isolation::Snapshot, &[3952][..], Advice::Mcp, MCP_READ),
+            (Isolation::Snapshot, &[3964], Advice::Mcp, MCP_DDL),
+            (Isolation::Snapshot, &[3952, 3964], Advice::Mcp, MCP_DDL),
+            (Isolation::Snapshot, &[3964, 3952], Advice::Mcp, MCP_DDL),
+            (Isolation::Snapshot, &[3952], Advice::Cli, CLI),
+            (Isolation::Snapshot, &[3964], Advice::Cli, CLI),
+            (Isolation::Snapshot, &[208], Advice::Mcp, ""),
+            (Isolation::ReadCommitted, &[3952], Advice::Mcp, ""),
         ] {
-            let failing =
-                Conn::new().replying(2, fake_server::error(number, 16, "It can't be read."));
-            let fake = serve_pool(vec![failing]);
+            let (mut reply, mut errors) = (Vec::new(), String::new());
+            for &number in numbers {
+                const DONE: usize = 13; // the token that ends each reply; only the last one stays
+                reply.truncate(reply.len().saturating_sub(DONE));
+                reply.extend(fake_server::error(number, 16, "It can't be read."));
+                errors += &format!(
+                    "-- error {number} (severity 16, state 1, line 1): It can't be read.\n"
+                );
+            }
+            let fake = serve_pool(vec![Conn::new().replying(2, reply)]);
             let mut profile = Settings {
                 isolation,
                 ..mcp_settings(&fake, 30)
@@ -2572,10 +2581,7 @@ mod tests {
             let called = block_on(plain(&engine));
             assert_eq!(called.exit, Exit::SqlError, "{}", called.text);
             let text = untimed(&called.text);
-            let expected = format!(
-                "-- error {number} (severity 16, state 1, line 1): It can't be read.\n{note}"
-            );
-            assert!(text.starts_with(&expected), "{text}");
+            assert!(text.starts_with(&format!("{errors}{note}")), "{text}");
             assert_eq!(
                 text.matches("-- note: ").count(),
                 usize::from(!note.is_empty()),

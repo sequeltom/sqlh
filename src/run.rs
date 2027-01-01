@@ -628,7 +628,9 @@ impl BatchSink for Counted<'_> {
         self.counts.errors += 1;
         self.counts.batch_max_severity = self.counts.batch_max_severity.max(error.severity);
         if NOT_UNDER_SNAPSHOT.contains(&error.number) {
-            self.counts.batch_not_under_snapshot = Some(error.number);
+            // 3964's way out is the one that serves both.
+            let number = Some(error.number);
+            self.counts.batch_not_under_snapshot = self.counts.batch_not_under_snapshot.max(number);
         }
         Ok(())
     }
