@@ -631,6 +631,16 @@ pub struct Sources<'a> {
 }
 
 pub fn resolve(opts: &Opts) -> Result<Settings, Failure> {
+    from_machine(|sources| resolve_with(opts, sources))
+}
+
+/// `resolve`, with the profile those settings came from: a second reading of the file could find
+/// it edited (R109).
+pub fn resolve_profile(opts: &Opts) -> Result<(Settings, Option<Profile>), Failure> {
+    from_machine(|sources| resolve_profile_with(opts, sources))
+}
+
+fn from_machine<T>(resolve: impl FnOnce(&Sources) -> T) -> T {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     // Once this run holds the lock, a load must not try to take it again for the migration.
     let locked = std::cell::Cell::new(false);
@@ -640,15 +650,12 @@ pub fn resolve(opts: &Opts) -> Result<Settings, Failure> {
         locked.set(true);
         Ok(Some(lock))
     };
-    resolve_with(
-        opts,
-        &Sources {
-            var: &var,
-            load: &load,
-            password: &credman::read,
-            lock: &take,
-        },
-    )
+    resolve(&Sources {
+        var: &var,
+        load: &load,
+        password: &credman::read,
+        lock: &take,
+    })
 }
 
 /// Why one reading of the profile didn't give settings.
@@ -672,8 +679,16 @@ impl From<Failure> for Attempt {
 /// which waits for the edit to finish, and reads both again (R20). If they still don't fit,
 /// an edit was cut short, and the run fails with how to repair it.
 pub fn resolve_with(opts: &Opts, sources: &Sources) -> Result<Settings, Failure> {
+    resolve_profile_with(opts, sources).map(|(settings, _)| settings)
+}
+
+/// `resolve_with`, with the profile the settings came from.
+pub fn resolve_profile_with(
+    opts: &Opts,
+    sources: &Sources,
+) -> Result<(Settings, Option<Profile>), Failure> {
     let name = match attempt(opts, sources) {
-        Ok(settings) => return Ok(settings),
+        Ok(resolved) => return Ok(resolved),
         Err(Attempt::Failed(failure)) => return Err(failure),
         Err(Attempt::Mismatch(name)) => name,
     };
@@ -684,7 +699,7 @@ pub fn resolve_with(opts: &Opts, sources: &Sources) -> Result<Settings, Failure>
         ))
     })?;
     match attempt(opts, sources) {
-        Ok(settings) => Ok(settings),
+        Ok(resolved) => Ok(resolved),
         Err(Attempt::Failed(failure)) => Err(failure),
         Err(Attempt::Mismatch(name)) => Err(Failure::usage(format!(
             "profile {name}'s stored password was stored for another server, login or \
@@ -694,7 +709,7 @@ pub fn resolve_with(opts: &Opts, sources: &Sources) -> Result<Settings, Failure>
     }
 }
 
-fn attempt(opts: &Opts, sources: &Sources) -> Result<Settings, Attempt> {
+fn attempt(opts: &Opts, sources: &Sources) -> Result<(Settings, Option<Profile>), Attempt> {
     let env = sources.var;
     let named = opts.profile.clone().or_else(|| env("SQLH_PROFILE"));
     let server_given = opts.server.is_some() || env("SQLCMDSERVER").is_some();
@@ -791,13 +806,18 @@ fn attempt(opts: &Opts, sources: &Sources) -> Result<Settings, Attempt> {
     }
     // An in-SQL SNAPSHOT works in a run that can write, since it has no wrapper transaction.
     if allow_write && opts.snapshot == Some(true) {
-        const INSTEAD: &str = "Start the SQL with SET TRANSACTION ISOLATION LEVEL SNAPSHOT instead";
+        // A command's SQL is sqlh's own, so there is nothing to start with a SET.
+        let instead = if opts.command.is_some() {
+            "Use a profile whose write_policy is \"flag\" or \"deny\", or drop --snapshot"
+        } else {
+            "Start the SQL with SET TRANSACTION ISOLATION LEVEL SNAPSHOT instead"
+        };
         return Err(Failure::usage(if opts.allow_write {
-            format!("--snapshot applies to read-only runs, not with --allow-write. {INSTEAD}")
+            format!("--snapshot applies to read-only runs, not with --allow-write. {instead}")
         } else {
             format!(
                 "--snapshot applies to read-only runs, and profile {} has write_policy = \
-                 \"allow\", so this run can write. {INSTEAD}",
+                 \"allow\", so this run can write. {instead}",
                 p.name
             )
         })
@@ -810,7 +830,7 @@ fn attempt(opts: &Opts, sources: &Sources) -> Result<Settings, Attempt> {
     };
     let defaults = Limits::default();
     let query_timeout = opts.query_timeout.or(p.query_timeout).unwrap_or(60);
-    Ok(Settings {
+    let settings = Settings {
         connect: ConnectOptions {
             server,
             database: opts
@@ -851,8 +871,9 @@ fn attempt(opts: &Opts, sources: &Sources) -> Result<Settings, Attempt> {
             .unwrap_or(DEFAULT_LOCK_TIMEOUT),
         isolation,
         exact_count: opts.exact_count.or(p.exact_count).unwrap_or(false),
-        profile: profile.map(|p| p.name),
-    })
+        profile: profile.as_ref().map(|p| p.name.clone()),
+    };
+    Ok((settings, profile))
 }
 
 /// The profile's stored credential, else SQLCMDPASSWORD. A stored password is only ever sent

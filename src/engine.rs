@@ -2543,10 +2543,13 @@ mod tests {
     // setting, gets no note.
     #[test]
     fn a_read_the_snapshot_level_fails_says_where_the_level_came_from() {
-        const MCP: &str = "-- note: the profile's snapshot = true runs every call under snapshot \
-                           isolation, which a call can't change\n";
+        const MCP: &str = "-- note: the profile's snapshot = true starts every call in a \
+                           snapshot transaction; for error 3952, start the SQL with SET \
+                           TRANSACTION ISOLATION LEVEL READ COMMITTED; for 3964, use a profile \
+                           without it\n";
         const CLI: &str = "-- note: the run read under snapshot isolation (--snapshot, or the \
-                           profile's snapshot = true); rerun with --snapshot=false\n";
+                           profile's snapshot = true); rerun with --snapshot=false, and without \
+                           any SET TRANSACTION ISOLATION LEVEL SNAPSHOT in the SQL\n";
         for (isolation, number, advice, note) in [
             (Isolation::Snapshot, 3952, Advice::Mcp, MCP),
             (Isolation::Snapshot, 3964, Advice::Mcp, MCP),

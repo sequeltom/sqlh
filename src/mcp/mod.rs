@@ -183,7 +183,6 @@ pub(crate) fn run(opts: McpOpts) -> Exit {
 /// never allowing writes (decision 16); with the profiles' descriptions for the instructions.
 /// Nothing connects here.
 fn resolve(opts: &McpOpts) -> Result<(Vec<(String, config::Settings)>, Launch), Failure> {
-    let config = config::load().map_err(Failure::usage)?;
     let mut profiles = Vec::new();
     let mut described = Vec::new();
     for name in &opts.profiles {
@@ -195,21 +194,13 @@ fn resolve(opts: &McpOpts) -> Result<(Vec<(String, config::Settings)>, Launch), 
             query_timeout: opts.query_timeout,
             ..Opts::default()
         };
-        let mut settings = config::resolve(&run_opts)?;
-        for_read_tools(&mut settings);
-        // The profile's name as the file has it (`--profile` matches it in any case).
-        let profile = config.find(name);
-        // `resolve` drops a profile's isolation level when the profile allows writes (a write must
-        // not rest on a dirty read); here nothing can write, so the profile's choice holds.
-        settings.isolation = profile.map_or(Ok(config::Isolation::default()), |p| {
-            config::isolation(&run_opts, p)
-        })?;
-        let name = profile.map_or_else(|| name.clone(), |p| p.name.clone());
+        let (settings, profile) = read_settings(&run_opts, config::resolve_profile)?;
+        // The name as the file has it (`--profile` matches it in any case).
         described.push(Profile {
-            name: name.clone(),
-            description: profile.and_then(|p| p.description.clone()),
+            name: profile.name.clone(),
+            description: profile.description,
         });
-        profiles.push((name, settings));
+        profiles.push((profile.name, settings));
     }
     let launch = Launch {
         profiles: described,
@@ -217,6 +208,22 @@ fn resolve(opts: &McpOpts) -> Result<(Vec<(String, config::Settings)>, Launch), 
         max_cell: opts.max_cell,
     };
     Ok((profiles, launch))
+}
+
+/// The read tools' settings for the profile `opts` names, and that profile, both from `resolve`'s
+/// one reading of the file: with the level from a second one, an edit in between could put the
+/// old profile's dirty reads on the new one's server (R109).
+fn read_settings(
+    opts: &Opts,
+    resolve: impl Fn(&Opts) -> Result<(config::Settings, Option<config::Profile>), Failure>,
+) -> Result<(config::Settings, config::Profile), Failure> {
+    let (mut settings, profile) = resolve(opts)?;
+    let profile = profile.unwrap_or_default();
+    for_read_tools(&mut settings);
+    // `resolve` drops a profile's isolation level when the profile allows writes (a write must
+    // not rest on a dirty read); here nothing can write, so the profile's choice holds.
+    settings.isolation = config::isolation(opts, &profile)?;
+    Ok((settings, profile))
 }
 
 /// What a profile's resolved settings become under `sqlh mcp`'s read tools, whatever its
@@ -1312,6 +1319,69 @@ mod tests {
         for_read_tools(&mut settings);
         assert_eq!(settings.connect.application_name, "sqlh mcp");
         assert!(!settings.allow_write);
+    }
+
+    // R109: the file changes at every reading, and a stored password that fits only the second
+    // one makes `resolve` read again under the lock. What comes back is one reading's.
+    #[test]
+    fn a_profile_edited_during_the_launch_is_read_whole() {
+        let reading = |server: &str, snapshot| config::Profile {
+            name: "P".into(),
+            description: Some(format!("on {server}")),
+            server: Some(server.into()),
+            user: Some("u".into()),
+            write_policy: Some(config::WritePolicy::Allow),
+            snapshot: Some(snapshot),
+            read_uncommitted: Some(!snapshot),
+            ..config::Profile::default()
+        };
+        let readings = [
+            reading("old-srv", false),
+            reading("new-srv", true),
+            reading("later-srv", false),
+        ];
+        for (from, isolation) in [
+            (&readings[0], config::Isolation::ReadUncommitted),
+            (&readings[1], config::Isolation::Snapshot),
+        ] {
+            let read = std::cell::Cell::new(0);
+            let load = || {
+                let profile = readings[read.replace(read.get() + 1)].clone();
+                Ok(config::Config {
+                    profiles: vec![profile],
+                    ..config::Config::default()
+                })
+            };
+            let password = |_: &str| {
+                Ok(Some(crate::credman::Stored {
+                    password: crate::secret::Secret::new("x".to_owned()),
+                    binding: crate::credman::Binding {
+                        user: "u".into(),
+                        identity: Some(config::identity(from)),
+                    },
+                }))
+            };
+            let opts = Opts {
+                profile: Some("p".into()),
+                ..Opts::default()
+            };
+            let (settings, profile) = read_settings(&opts, |opts| {
+                config::resolve_profile_with(
+                    opts,
+                    &config::Sources {
+                        var: &|_| None,
+                        load: &load,
+                        password: &password,
+                        lock: &|| Ok(None),
+                    },
+                )
+            })
+            .unwrap();
+            assert_eq!(&profile, from);
+            assert_eq!(Some(settings.connect.server), from.server);
+            assert_eq!(settings.isolation, isolation);
+            assert!(!settings.allow_write);
+        }
     }
 
     fn lines(input: &[u8], max: usize) -> Vec<Option<Vec<u8>>> {

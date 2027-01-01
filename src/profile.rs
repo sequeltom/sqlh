@@ -213,7 +213,13 @@ fn add(name: &str, opts: &Opts, out: &mut Out, store: &dyn Store) -> Result<(), 
         .clone()
         .ok_or_else(|| Failure::usage("profiles add needs -S server"))?;
     // Before the password is asked for or anything is saved: a run with both levels on is refused.
-    config::isolation(&Opts::default(), &profile)?;
+    if profile.read_uncommitted == Some(true) && profile.snapshot == Some(true) {
+        return Err(Failure::usage(format!(
+            "profile {name} would have both read_uncommitted = true and snapshot = true, and a \
+             run reads under one isolation level. Nothing was saved; repeat the command with \
+             --snapshot=false or --read-uncommitted=false"
+        )));
+    }
     // Before the password is asked for or anything is saved: a run with this server would be
     // refused anyway (DESIGN.md §4.2).
     check_server(&server).map_err(|reason| Failure::usage(format!("-S {reason}")))?;

@@ -2456,7 +2456,10 @@ impl<'a> Guard<'a> {
                         })
                         && let Some(hint) = lock_hint(token.name) =>
                 {
-                    let column = format!("t.{}", shown(token.text));
+                    let column = format!(
+                        "t.{}, or use another name where a column list defines it",
+                        shown(token.text)
+                    );
                     let blocked = self.holds_locks(token.line, hint, Some(&column));
                     if open.is_empty() {
                         return Err(blocked);
@@ -2744,7 +2747,8 @@ impl<'a> Guard<'a> {
             // Anywhere, not only where a hint goes: a table list is only guessed at from the text
             // (`uncommitted_reads`), and a missed lock hint blocks other sessions.
             word if LOCK_HINTS.contains(&word) => {
-                let column = format!("[{}]", shown(token.text));
+                // In brackets alone in parentheses, it is refused again after a name.
+                let column = format!("[{0}], or t.[{0}] in parentheses", shown(token.text));
                 return Err(self.holds_locks(line, word, Some(&column)));
             }
             word if BLOCKED.contains(&word) => {
@@ -2790,7 +2794,7 @@ impl<'a> Guard<'a> {
         contention(
             line,
             reason,
-            "Remove it, or rerun with --snapshot instead for one consistent view".into(),
+            "Remove it, and add --snapshot if the run needs one consistent view".into(),
             Some(
                 "Remove it (snapshot = true in the profile gives one consistent view without \
                  locks)"
@@ -2801,20 +2805,37 @@ impl<'a> Guard<'a> {
 
     /// Refuses a `SET`, at `after`, that makes other sessions wait or lose (decision 24): the
     /// levels that hold locks, a deadlock priority above LOW, and a longer lock timeout than the
-    /// run's. And SNAPSHOT in a run that hasn't got it, which can only fail. The options are
-    /// looked for right after `SET`: neither server takes one of them later in a list (195).
+    /// run's. And SNAPSHOT in a run that hasn't got it, which can only fail.
+    ///
+    /// Both servers take a list of the options that take a value, and apply each in turn:
+    /// `SET DATEFIRST 1, LOCK_TIMEOUT -1` (R117). No other option can stand in one (102, 156, 195).
     fn check_contention_set(&self, line: u32, after: &Lexer<'a>) -> Result<(), Blocked> {
-        let Some(option) = after.word(0) else {
-            return Ok(());
-        };
-        if in_list(&["TRAN", "TRANSACTION"], option) {
-            if after.spells(1, "ISOLATION") && after.spells(2, "LEVEL") {
-                return self.check_isolation(line, &after.after(3));
+        let mut at = after.clone();
+        // A `SET` ends the walk: it has one of its own, so a batch is walked once.
+        while let Some(option) = at
+            .next()
+            .filter(|t| t.kind == Kind::Word && !t.is_word("SET"))
+        {
+            if in_list(&["TRAN", "TRANSACTION"], option.name) {
+                if at.spells(0, "ISOLATION") && at.spells(1, "LEVEL") {
+                    return self.check_isolation(line, &at.after(2));
+                }
+                break;
             }
-        } else if spells(option, "DEADLOCK_PRIORITY") {
-            return self.check_deadlock_priority(line, &after.after(1));
-        } else if spells(option, "LOCK_TIMEOUT") {
-            return self.check_lock_timeout(line, &after.after(1));
+            if option.spells_word("DEADLOCK_PRIORITY") {
+                self.check_deadlock_priority(line, &at)?;
+            } else if option.spells_word("LOCK_TIMEOUT") {
+                self.check_lock_timeout(line, &at)?;
+            }
+            let value = match at.next() {
+                Some(t) if t.kind == Kind::Punct('-') => at.next(),
+                value => value,
+            };
+            if value.is_none_or(|t| matches!(t.kind, Kind::Punct(_)))
+                || at.next().is_none_or(|t| t.kind != Kind::Punct(','))
+            {
+                break;
+            }
         }
         Ok(())
     }
@@ -7555,11 +7576,11 @@ mod tests {
         let n = 100_000;
         for (statement, most) in [
             ("SET ", 5),
-            ("SET AUTOPILOT = ", 9),
+            ("SET AUTOPILOT = ", 10),
             ("OPEN ", 4),
             ("OPEN MASTER ", 7),
             ("OPEN c\n", 5),
-            ("UPDATE #t SET autopilot = 1\n", 17),
+            ("UPDATE #t SET autopilot = 1\n", 18),
         ] {
             let sql = statement.repeat(n);
             let used = work_in_mcp(&sql);
@@ -11310,14 +11331,13 @@ mod tests {
     }
 
     const FOR_WRITING: &str = "Remove it: a read without it releases its locks as it goes";
-    const FOR_ONE_VIEW: &str =
-        "Remove it, or rerun with --snapshot instead for one consistent view";
+    const FOR_ONE_VIEW: &str = "Remove it, and add --snapshot if the run needs one consistent view";
 
     /// The reason a lock hint is refused with, `written` being how the text spells it.
     fn holds(hint: &str, written: &str) -> String {
         format!(
             "{hint} holds its locks until the run ends, so other sessions wait on them (if it is \
-             a column name, write it as [{written}])"
+             a column name, write it as [{written}], or t.[{written}] in parentheses)"
         )
     }
 
@@ -11391,7 +11411,8 @@ mod tests {
                         b.reason,
                         format!(
                             "{hint} holds its locks until the run ends, so other sessions wait \
-                             on them (if it is a column name, write it as t.{})",
+                             on them (if it is a column name, write it as t.{}, or use another \
+                             name where a column list defines it)",
                             shown(&quoted)
                         ),
                         "{sql:?}"
@@ -11643,6 +11664,102 @@ mod tests {
             );
         }
         assert!(check("SET lock_timeout\u{200D} 99999", READ_ONLY).is_err());
+    }
+
+    // R117: both servers apply each option of a list (2016 SP3 and 2025), so each is checked; the
+    // ones that pass are what they refuse whole (102, 156, 195), or a column's.
+    #[test]
+    fn a_contention_setting_is_found_anywhere_in_a_set_list() {
+        for before in [
+            "DEADLOCK_PRIORITY LOW",
+            "DEADLOCK_PRIORITY - /* a */ 5",
+            "LOCK_TIMEOUT 500",
+            "DATEFIRST 1",
+            "DATEFIRST @d",
+            "DATEFORMAT mdy",
+            "LANGUAGE us_english",
+            "LANGUAGE N'us_english'",
+            "LANGUAGE [us_english]",
+            "CONTEXT_INFO 0x",
+            "FIPS_FLAGGER 'ENTRY'",
+            "QUERY_GOVERNOR_COST_LIMIT -1",
+            "QUERY_GOVERNOR_COST_LIMIT 1.5",
+            "DATEFIRST 1, DATEFORMAT mdy, LANGUAGE us_english",
+        ] {
+            for (option, reason) in [
+                ("LOCK_TIMEOUT 99999", "SET LOCK_TIMEOUT 99999 would"),
+                ("lock_timeout\u{200D} -1", "SET LOCK_TIMEOUT -1 would"),
+                ("DEADLOCK_PRIORITY HIGH", "SET DEADLOCK_PRIORITY HIGH can"),
+                (
+                    "DATEFIRST 3, DEADLOCK_PRIORITY 5",
+                    "SET DEADLOCK_PRIORITY 5 can",
+                ),
+            ] {
+                let sql = format!("SET {before}, {option} SELECT 1");
+                assert!(blocked(&sql).reason.starts_with(reason), "{sql:?}");
+            }
+            allowed(&format!(
+                "SET {before}, LOCK_TIMEOUT 500, DEADLOCK_PRIORITY -7 SELECT 1"
+            ));
+        }
+        for sql in [
+            "SET DATEFIRST 1 SELECT session_id, lock_timeout, deadlock_priority FROM dbo.T",
+            "SET NOCOUNT ON SELECT session_id, lock_timeout FROM dbo.T",
+            "UPDATE #t SET a = 1, lock_timeout = 99999",
+            "SET DATEFIRST 1, [LOCK_TIMEOUT] 99999",
+        ] {
+            allowed(sql);
+        }
+    }
+
+    #[test]
+    fn a_batch_of_set_lists_takes_linear_work() {
+        let per_byte = |sql: String| {
+            let work = Work::new(&sql, WORK_BASE, WORK_PER_BYTE);
+            let guard = Guard {
+                sql: &sql,
+                work: &work,
+                compile_only: false,
+                reused_session: false,
+                lock_timeout: 10,
+                snapshot: false,
+            };
+            assert_eq!(guard.check_writes(), Ok(()));
+            assert!(!work.exceeded());
+            work.used.get() as f64 / sql.len() as f64
+        };
+        for list in ["DATEFIRST 1, ", "SET 1, ", "SET, ", "DATEFIRST SET, "] {
+            let of = |n: usize| per_byte(format!("SET {}DATEFIRST 1", list.repeat(n)));
+            let (small, large) = (of(100), of(10_000));
+            assert!(large < small * 1.1, "{list:?}: {small} {large}");
+        }
+    }
+
+    // What a refusal says to write instead is let through (R108, R110).
+    #[test]
+    fn what_a_lock_refusal_advises_passes() {
+        for (sql, fixed) in [
+            ("SELECT XLOCK FROM t", "SELECT [XLOCK] FROM t"),
+            ("SELECT 1 AS XLOCK", "SELECT 1 AS [XLOCK]"),
+            ("SELECT MAX(XLOCK) FROM t", "SELECT MAX(t.[XLOCK]) FROM t"),
+            ("SELECT MAX([XLOCK]) FROM t", "SELECT MAX(t.[XLOCK]) FROM t"),
+            (
+                "WITH c([XLOCK]) AS (SELECT 1) SELECT * FROM c",
+                "WITH c(x) AS (SELECT 1) SELECT x AS [XLOCK] FROM c",
+            ),
+        ] {
+            let b = blocked(sql);
+            assert!(b.reason.starts_with("XLOCK holds"), "{sql:?}");
+            allowed(fixed);
+        }
+        let snapshot_run = Policy {
+            snapshot: true,
+            ..READ_ONLY
+        };
+        let held = "SELECT * FROM t WITH (HOLDLOCK)";
+        assert_eq!(blocked(held).advice, FOR_ONE_VIEW);
+        assert!(check(held, snapshot_run).is_err(), "the flag alone");
+        assert_eq!(check("SELECT * FROM t", snapshot_run), Ok(()));
     }
 
     // Each is a column's, or an error on both servers that sets nothing (102, 195).

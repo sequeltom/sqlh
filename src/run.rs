@@ -1348,11 +1348,15 @@ pub(crate) async fn run_opened(
                 out.note(match settings.limits.advice {
                     output::Advice::Cli => {
                         "the run read under snapshot isolation (--snapshot, or the profile's \
-                         snapshot = true); rerun with --snapshot=false"
+                         snapshot = true); rerun with --snapshot=false, and without any SET \
+                         TRANSACTION ISOLATION LEVEL SNAPSHOT in the SQL"
                     }
                     output::Advice::Mcp => {
-                        "the profile's snapshot = true runs every call under snapshot isolation, \
-                         which a call can't change"
+                        // A read leaves the snapshot with the level, but the transaction stays
+                        // one, and 3964 is the transaction's (measured on 2016 SP3 and 2025).
+                        "the profile's snapshot = true starts every call in a snapshot \
+                         transaction; for error 3952, start the SQL with SET TRANSACTION ISOLATION \
+                         LEVEL READ COMMITTED; for 3964, use a profile without it"
                     }
                 })
                 .map_err(output_failure)?;

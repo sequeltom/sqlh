@@ -4678,7 +4678,17 @@ fn snapshot_with_writes_or_dirty_reads_is_a_usage_error() {
     );
     refused(
         &profiled(&["writer", "--snapshot"]),
-        "--snapshot applies to read-only runs, and profile writer has write_policy = \"allow\"",
+        "--snapshot applies to read-only runs, and profile writer has write_policy = \"allow\", \
+         so this run can write. Start the SQL with SET TRANSACTION ISOLATION LEVEL SNAPSHOT instead",
+    );
+    // A command's SQL is sqlh's own.
+    refused(
+        &run(sqlh()
+            .args(["--profile", "writer", "--snapshot", "tables"])
+            .env("SQLH_CONFIG", &config)),
+        "--snapshot applies to read-only runs, and profile writer has write_policy = \"allow\", \
+         so this run can write. Use a profile whose write_policy is \"flag\" or \"deny\", or drop \
+         --snapshot",
     );
 }
 
@@ -4697,8 +4707,8 @@ fn sql_that_holds_locks_is_refused() {
     assert_eq!(
         refused(&[], "SELECT a\nFROM dbo.t WITH (UPDLOCK)"),
         "-- blocked: line 2: UPDLOCK holds its locks until the run ends, so other sessions wait \
-         on them (if it is a column name, write it as [UPDLOCK]); nothing was run. Remove it: a \
-         read without it releases its locks as it goes\n"
+         on them (if it is a column name, write it as [UPDLOCK], or t.[UPDLOCK] in parentheses); \
+         nothing was run. Remove it: a read without it releases its locks as it goes\n"
     );
     let snapshot = "SET TRANSACTION ISOLATION LEVEL SNAPSHOT; SELECT 1";
     assert_eq!(
@@ -5093,6 +5103,15 @@ fn profile_add_saves_the_lock_settings_and_list_shows_them() {
         }
         let r = profiles(&args);
         assert_eq!(r.code, 3, "{}", r.stdout);
+        assert!(
+            r.stdout.contains(&format!(
+                "profile {name} would have both read_uncommitted = true and snapshot = true, and \
+                 a run reads under one isolation level. Nothing was saved; repeat the command \
+                 with --snapshot=false or --read-uncommitted=false"
+            )),
+            "{}",
+            r.stdout
+        );
         assert_eq!(saved(), before);
     }
     let r = snapshot(&["--snapshot=false"]);
@@ -8869,8 +8888,11 @@ mod live {
     #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
     fn ctrl_break_cancels_a_run_waiting_for_its_reader() {
         let (p, db) = target();
-        let sql = "SELECT TOP (200000) a.object_id, a.name FROM sys.all_objects AS a \
-                   CROSS JOIN sys.all_objects AS b";
+        // Made-up rows, 20 MB of them: a read of the catalog waits behind any other test's open
+        // DDL, and the cancel then finds the run waiting for the server instead (2027-01-01).
+        let sql = "WITH d AS (SELECT n FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) AS v(n)) \
+                   SELECT REPLICATE('x', 200) AS c FROM d AS a CROSS JOIN d AS b CROSS JOIN d AS e \
+                   CROSS JOIN d AS f CROSS JOIN d AS g";
         let mut child = spawn_in_group(
             Command::new(exe())
                 .stdin(Stdio::null())
@@ -9402,13 +9424,38 @@ mod live {
             r.stdout.contains("-- error 3964 (severity 16, ")
                 && r.stdout.contains(
                     "\n-- note: the run read under snapshot isolation (--snapshot, or the \
-                     profile's snapshot = true); rerun with --snapshot=false\n"
+                     profile's snapshot = true); rerun with --snapshot=false, and without any \
+                     SET TRANSACTION ISOLATION LEVEL SNAPSHOT in the SQL\n"
                 ),
             "{}",
             r.stdout
         );
         let r = live(&p, &db, &["--snapshot=false", "-Q", indexed]);
         assert_eq!(r.code, 0, "{}", r.stdout);
+        // Another level in the SQL doesn't help: the transaction began as a snapshot, which is why
+        // sqlh mcp's note sends 3964 to another profile. (3952 it does help, which no live test can
+        // show: it takes a table in a database without snapshots, and these write only here.)
+        let sql = format!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED; {indexed}");
+        let r = live(&p, &db, &["--snapshot", "-Q", &sql]);
+        assert_eq!(r.code, 1, "{}", r.stdout);
+        assert!(r.stdout.contains("-- error 3964 "), "{}", r.stdout);
+    }
+
+    // R117: why the guard reads a SET list whole.
+    #[test]
+    #[ignore = "live: needs SQLH_TEST_PROFILE; run with --ignored"]
+    fn a_set_list_sets_each_of_its_options() {
+        let (p, db) = target();
+        let list = "SET DATEFIRST 1, LOCK_TIMEOUT 99999, DEADLOCK_PRIORITY HIGH";
+        let r = live(&p, &db, &["-Q", list]);
+        assert_eq!(r.code, 5, "{}", r.stdout);
+        let sql = format!(
+            "{list}; SELECT lock_timeout, deadlock_priority FROM sys.dm_exec_sessions WHERE \
+             session_id = @@SPID"
+        );
+        let r = live(&p, &db, &["--allow-write", "-Q", &sql]);
+        assert_eq!(r.code, 0, "{}", r.stdout);
+        assert!(r.stdout.contains("\n99999\t5\n"), "{}", r.stdout);
     }
 
     // Decision 24: what makes the guard refuse a quoted lock hint after any name (DESIGN.md §7).
@@ -16697,8 +16744,9 @@ mod live {
             assert!(
                 text.contains("-- error 3964 ")
                     && text.contains(
-                        "\n-- note: the profile's snapshot = true runs every call under snapshot \
-                         isolation, which a call can't change\n"
+                        "\n-- note: the profile's snapshot = true starts every call in a \
+                         snapshot transaction; for error 3952, start the SQL with SET TRANSACTION \
+                         ISOLATION LEVEL READ COMMITTED; for 3964, use a profile without it\n"
                     ),
                 "{text}"
             );
@@ -16713,8 +16761,8 @@ mod live {
             assert_eq!(
                 split_status(&text).0,
                 "-- blocked: line 1: HOLDLOCK holds its locks until the run ends, so other \
-                 sessions wait on them (if it is a column name, write it as [HOLDLOCK]); nothing \
-                 was run. Remove it: a read without it releases its locks as it goes\n"
+                 sessions wait on them (if it is a column name, write it as [HOLDLOCK], or \
+                 t.[HOLDLOCK] in parentheses); nothing was run. Remove it: a read without it releases its locks as it goes\n"
             );
             let (code, _, stderr) = mcp.finish();
             assert_eq!(code, 0, "{stderr}");
