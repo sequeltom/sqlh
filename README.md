@@ -139,7 +139,7 @@ sqlh --profile dev activity                # what runs now, and who blocks whom
 
 ### Writing
 
-Every run is read-only unless both the profile and the run allow writes. A new profile refuses writes altogether. To allow them, change the profile's policy, then ask for writes on each run:
+Every run is read-only unless both the profile and the run allow writes (a profile set to `--write-policy allow` needs no flag). A new profile refuses writes altogether. To allow them, change the profile's policy, then ask for writes on each run:
 
 ```powershell
 sqlh profiles add dev --write-policy flag
